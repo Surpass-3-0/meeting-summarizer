@@ -14,13 +14,28 @@ __pycache__/
 *.pem
 *.key
 
-# Media and Word files that may be dropped in while testing
+# Documents are data, not part of the project: PDF, Word, Excel, CSV
+*.pdf
+*.doc
+*.docx
+*.docm
+*.dotx
+*.rtf
+*.xls
+*.xlsx
+*.xlsm
+*.xlsb
+*.csv
+~$*
+
+# Media that may be dropped in while testing
 *.mp4
+*.mkv
 *.wav
+*.mp3
+*.m4a
 *.npy
 *.npz
-*.docx
-~$*
 
 # OS and editors
 Thumbs.db

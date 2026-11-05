@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import docx_review, frames, glossary, jobs, pipeline, transcribe
 from .claude_engine import lessons_file
-from .config import (BACKUPS, CLIENTS_ROOT, DATA, GLOSSARY, HOME, LESSONS, MEETINGS, RECORDINGS_DIR, ROOT, clients,
+from .config import (BACKUPS, CLIENTS_ROOT, DATA, GLOSSARY, HOME, LESSONS, MEETINGS, PORT, RECORDINGS_DIR, ROOT, clients,
                      save_settings, settings)
 from .export import ExportError, build
 from .export import signature as export_signature
@@ -47,6 +47,24 @@ def _used() -> dict[str, str]:
 
 app = FastAPI(lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=WEB), name="static")
+
+LOCAL_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+LOCAL_ORIGINS = {f"http://{h}" for h in LOCAL_HOSTS}
+
+
+@app.middleware("http")
+async def only_this_page(request, call_next):
+    """The server listens on 127.0.0.1 only, but a web page open in the browser can still send requests to it.
+    Accept only the tool's own page: a foreign Host header (DNS rebinding) or a request sent by another site
+    (approve, delete, open a file...) is refused. Opening the tool from a toast or a bookmark still works."""
+    if request.headers.get("host") not in LOCAL_HOSTS:
+        return Response("forbidden", status_code=403)
+    origin = request.headers.get("origin")
+    site = request.headers.get("sec-fetch-site")
+    navigation = request.method == "GET" and request.headers.get("sec-fetch-mode") == "navigate"
+    if (origin and origin not in LOCAL_ORIGINS) or (site in ("cross-site", "same-site") and not navigation):
+        return Response("forbidden", status_code=403)
+    return await call_next(request)
 
 
 def _meeting(mid: str) -> dict:
