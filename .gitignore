@@ -1,0 +1,29 @@
+# Meeting data: transcripts, summaries, recordings, lessons, glossary, settings, server log.
+# Real client material, never in the repository.
+data/
+
+# Environments and dependencies (rebuilt from README "התקנה מחדש")
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+
+# Secrets, in case one is ever added
+.env
+.env.*
+*.pem
+*.key
+
+# Media and Word files that may be dropped in while testing
+*.mp4
+*.wav
+*.npy
+*.npz
+*.docx
+~$*
+
+# OS and editors
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
