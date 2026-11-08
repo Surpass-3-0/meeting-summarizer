@@ -19,6 +19,9 @@ from .config import CLIENTS_ROOT, HOME, LESSONS, LESSONS_TECH, SKILL_DIR, settin
 
 M365 = "mcp__claude_ai_Microsoft_365__"
 TIMEOUT_SEC = 20 * 60
+LOGIN_EXPIRED = ("Claude Code לא מחובר: ההתחברות שלו פגה, ולכן Claude לא רץ. כדי לחבר מחדש: פותחים PowerShell, "
+                 "מריצים ⁦claude⁩, כותבים בתוכו ⁦/login⁩ ומתחברים בדפדפן. אחר כך לוחצים כאן \"לנסות שוב\". "
+                 "התמלול וההערות שמורים, לא צריך להקליט מחדש.")
 
 
 class ClaudeError(RuntimeError):
@@ -30,6 +33,18 @@ def _claude_exe() -> str:
     if not Path(exe).exists():
         raise ClaudeError("לא נמצא Claude Code (claude.exe). צריך שהוא יהיה מותקן ומחובר.")
     return exe
+
+
+def logged_in() -> bool | None:
+    """Whether Claude Code is signed in, from `claude auth status` (no model call, about a second).
+    None when it can't tell, e.g. an older Claude Code without that command."""
+    try:
+        out = subprocess.run([_claude_exe(), "auth", "status"], capture_output=True, stdin=subprocess.DEVNULL,
+                             encoding="utf-8", errors="replace", timeout=30,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return bool(json.loads(out.stdout).get("loggedIn"))
+    except Exception:
+        return None
 
 
 def run(prompt: str, cwd: Path, tools: list[str] = (), resume: str | None = None,
@@ -79,7 +94,10 @@ def run(prompt: str, cwd: Path, tools: list[str] = (), resume: str | None = None
     stderr = errfile.read()[-800:]
     errfile.close()
     if err or result is None:
-        raise ClaudeError(f"Claude נכשל: {err or stderr or 'אין תשובה'}")
+        detail = err or stderr or "אין תשובה"
+        if any(w in detail.lower() for w in ("authenticate", "oauth", "/login", "not logged in", "401")):
+            raise ClaudeError(LOGIN_EXPIRED)
+        raise ClaudeError(f"Claude נכשל: {detail}")
     return result, session
 
 

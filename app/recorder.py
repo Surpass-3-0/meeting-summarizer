@@ -28,6 +28,10 @@ OUT_RATE = 16000
 BLOCK = RATE // 10          # 100 ms
 SILENT_DB = -50.0
 SYSTEM_SILENCE_WARN_SEC = 90
+DEAD_DB = -80.0             # below this a microphone is muted or not the one in use, not just quiet
+MIC_DEAD_WARN_SEC = 20
+MIC_SWITCH_SEC = 10         # a dead microphone for this long: look for one that hears the room and switch
+MIC_RECHECK_SEC = 30        # when no other microphone was alive, look again after this long
 
 
 def _com_init() -> None:
@@ -56,6 +60,10 @@ class _Channel(threading.Thread):
         self.last_loud = 0.0
         self.error: str | None = None
         self.live = False
+        self.device_name = ""
+        self.device_id = ""
+        self.last_alive = time.time()  # last time the level was above DEAD_DB
+        self.reconnect = threading.Event()  # look the device up again now (the user picked another one)
 
     def run(self):
         warnings.simplefilter("ignore")  # soundcard warns on every loopback gap
@@ -79,19 +87,23 @@ class _Channel(threading.Thread):
                     device = self.find_device()
                 except Exception as e:
                     self.error = str(e)
+                self.reconnect.clear()
                 if device is None:
-                    self.live, self.level = False, -120.0
+                    self.live, self.level, self.device_name, self.device_id = False, -120.0, "", ""
                     pad_to_now()
                     self.stop_event.wait(1)
                     continue
                 try:
                     with device.recorder(samplerate=RATE, channels=1, blocksize=BLOCK) as rec:
-                        self.error, self.live = None, True
-                        while not self.stop_event.is_set():
+                        self.error, self.live, self.device_name, self.device_id = None, True, device.name, device.id
+                        self.last_alive = time.time()
+                        while not self.stop_event.is_set() and not self.reconnect.is_set():
                             data = rec.record(numframes=BLOCK).reshape(-1)
                             self.level = _db(data)
                             if self.level > SILENT_DB:
                                 self.last_loud = time.time()
+                            if self.level > DEAD_DB:
+                                self.last_alive = time.time()
                             # 48k -> 16k: averaging each 3 samples is a good enough low-pass for speech
                             n = len(data) // 3 * 3
                             down = data[:n].reshape(-1, 3).mean(axis=1)
@@ -101,6 +113,35 @@ class _Channel(threading.Thread):
                 except Exception as e:  # device gone or switched; look it up again in a second
                     self.error, self.live, self.level = str(e), False, -120.0
                     self.stop_event.wait(1)
+
+
+def find_microphone(mic_id: str | None):
+    """The chosen microphone, or Windows' default when none is chosen or the chosen one is unplugged."""
+    if mic_id:
+        m = next((m for m in sc.all_microphones(include_loopback=False) if m.id == mic_id), None)
+        if m is not None:
+            return m
+    return sc.default_microphone()
+
+
+def list_microphones(measure: float = 0.0) -> list[dict]:
+    """Every input device, Windows' default first marked, with its level over `measure` seconds if asked
+    (a muted or unused microphone reads around -90 dB, one that hears the room -50 or louder)."""
+    _com_init()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        default = sc.default_microphone()
+        out = []
+        for m in sc.all_microphones(include_loopback=False):
+            db = None
+            if measure:
+                try:
+                    with m.recorder(samplerate=RATE, channels=1) as r:
+                        db = round(_db(r.record(numframes=int(RATE * measure)).reshape(-1)), 1)
+                except Exception:
+                    db = None
+            out.append({"id": m.id, "name": m.name, "default": m.id == default.id, "db": db})
+    return out
 
 
 def _loopback_finder(speaker_name: str):
@@ -127,6 +168,9 @@ class Recorder:
         self.base: Path | None = None
         self.meeting_id: str | None = None
         self.expect_call = True  # an in-person meeting has no call audio, so silence there is no problem
+        self.mic_id: str | None = None  # None = Windows' default microphone
+        self.switched: dict | None = None  # the last automatic switch away from a dead microphone
+        self._next_mic_check = 0.0
 
     @property
     def running(self) -> bool:
@@ -143,11 +187,36 @@ class Recorder:
             self.base = BACKUPS / self.started.strftime("%Y-%m-%d_%H%M%S")
             self._stop = threading.Event()
             self._loops = {}
-            self._mic = _Channel("mic", sc.default_microphone, self.base.with_suffix(".mic.wav"), self.t0, self._stop)
+            self.switched, self._next_mic_check = None, 0.0
+            self._mic = _Channel("mic", lambda: find_microphone(self.mic_id), self.base.with_suffix(".mic.wav"), self.t0, self._stop)
             self._mic.start()
             self._scan()
             threading.Thread(target=self._scanner, args=(self._stop,), daemon=True).start()
             return self.status()
+
+    def set_mic(self, mic_id: str | None) -> None:
+        """Use another microphone, also in the middle of a recording: the channel reconnects to it and the
+        moment of the switch stays aligned with the clock."""
+        self.mic_id = mic_id or None
+        self._next_mic_check = 0.0
+        if self.running and self._mic:
+            self._mic.reconnect.set()
+
+    def _watch_mic(self):
+        """A microphone that reads dead silence (muted, or not the one in the room: a new webcam can take
+        over as Windows' default) is switched to the loudest other microphone that hears something, so the
+        recording works whichever microphone is connected. The switch is for this recording only."""
+        ch, now = self._mic, time.time()
+        if ch is None or not ch.live or now - ch.last_alive < MIC_SWITCH_SEC or now < self._next_mic_check:
+            return
+        self._next_mic_check = now + MIC_RECHECK_SEC
+        alive = [m for m in list_microphones(0.5)
+                 if m["id"] != ch.device_id and m["db"] is not None and m["db"] > DEAD_DB]
+        if not alive or self._mic is not ch or not self.running:
+            return
+        best = max(alive, key=lambda m: m["db"])
+        self.switched = {"from": ch.device_name, "to": best["name"], "at": round(now - self.t0)}
+        self.set_mic(best["id"])
 
     def _scan(self):
         """Start a loopback channel for every output device we are not recording yet."""
@@ -163,8 +232,10 @@ class Recorder:
         while not stop.wait(self.SCAN_SEC):
             try:
                 with self._lock:
-                    if self._stop is stop:
-                        self._scan()
+                    if self._stop is not stop:
+                        continue
+                    self._scan()
+                self._watch_mic()  # outside the lock: measuring the microphones takes a second or two
             except Exception as e:  # never let device enumeration kill the recording
                 print("recorder scan:", e)
 
@@ -214,12 +285,15 @@ class Recorder:
             "started": self.started.isoformat(timespec="seconds"),
             "elapsed": now - self.t0,
             "mic_db": round(self._mic.level, 1),
+            "mic_id": self.mic_id,
+            "mic_warning": self._mic.live and now - self._mic.last_alive > MIC_DEAD_WARN_SEC,
+            "mic_switched": self.switched,
             "sys_db": round(loud.level if loud else -120.0, 1),
             "sys_quiet_sec": round(sys_quiet),
             "sys_warning": self.expect_call and sys_quiet > SYSTEM_SILENCE_WARN_SEC,
             "expect_call": self.expect_call,
             "devices": {
-                "mic": "המיקרופון" + ("" if self._mic.live else " (מתחבר מחדש)"),
+                "mic": (self._mic.device_name or "המיקרופון") + ("" if self._mic.live else " (מתחבר מחדש)"),
                 "system": loud.label if loud and loud.level > SILENT_DB else ", ".join(ch.label for ch in loops if ch.live),
                 "outputs": [{"name": ch.label, "live": ch.live, "db": round(ch.level, 1)} for ch in loops],
             },

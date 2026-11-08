@@ -375,3 +375,4 @@ h3 { font-size: var(--fs); margin: 0; font-weight: 700; }
 .chat-card .qs { padding: 0; }
 .ask-inline { display: grid; gap: var(--s2); }
 .chat-card.drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
+.banner code { font-family: Consolas, monospace; background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; unicode-bidi: isolate; }

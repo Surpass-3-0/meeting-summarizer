@@ -11,12 +11,12 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import docx_review, frames, glossary, jobs, pipeline, transcribe
-from .claude_engine import lessons_file
+from .claude_engine import lessons_file, logged_in
 from .config import (BACKUPS, CLIENTS_ROOT, DATA, GLOSSARY, HOME, LESSONS, MEETINGS, PORT, RECORDINGS_DIR, ROOT, clients,
                      save_settings, settings)
 from .export import ExportError, build
 from .export import signature as export_signature
-from .recorder import list_backups, recorder
+from .recorder import list_backups, list_microphones, recorder
 from .watcher import check_recording, list_recordings, watcher
 
 WEB = ROOT / "web"
@@ -26,6 +26,7 @@ HF_CACHE = HOME / ".cache" / "huggingface" / "hub"
 @asynccontextmanager
 async def lifespan(_app):
     _lower_priority()
+    recorder.mic_id = settings().get("mic_id")  # the microphone the user picked, None = Windows' default
     watcher.start()
     pipeline.recover_interrupted()
     yield
@@ -382,6 +383,34 @@ def frame(mid: str, name: str):
 @app.get("/api/recorder")
 def rec_status():
     return recorder.status()
+
+
+_login = {"at": 0.0, "value": None}
+
+
+@app.get("/api/claude/status")
+def claude_status(fresh: bool = False):
+    """Whether Claude Code is signed in, so an expired login shows up before the meeting, not after it."""
+    import time
+    if fresh or time.time() - _login["at"] > 60:
+        _login.update(at=time.time(), value=logged_in())
+    return {"logged_in": _login["value"]}
+
+
+@app.get("/api/mics")
+def mics(measure: bool = False):
+    """Input devices; with measure, each one's level over half a second (works during a recording too)."""
+    return {"mics": list_microphones(0.5 if measure else 0.0), "chosen": recorder.mic_id}
+
+
+@app.put("/api/recorder/mic")
+def set_mic(mic_id: str | None = Body(None, embed=True)):
+    """Pick the microphone (None = Windows' default). Takes effect at once, also mid-recording, and is remembered."""
+    if mic_id and mic_id not in {m["id"] for m in list_microphones()}:
+        raise HTTPException(400, "המיקרופון לא נמצא. אולי הוא נותק.")
+    recorder.set_mic(mic_id)
+    save_settings({**settings(), "mic_id": mic_id or None})
+    return {"ok": True, "chosen": recorder.mic_id}
 
 
 # ---------- storage ----------

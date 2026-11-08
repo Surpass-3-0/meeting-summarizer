@@ -243,6 +243,42 @@ function stylePicker(M, onPick) {
   return box;
 }
 
+/* ----- which microphone to record from (also switchable mid-recording) ----- */
+function micPicker() {
+  const sel = h("select", { class: "input", "aria-label": "מיקרופון להקלטה", style: "flex:1;min-width:0" });
+  const note = h("span", { class: "muted small" });
+  let list = [], chosen = null;
+  const label = (m) => {
+    const lvl = m.db == null ? "" : m.db < -80 ? " · לא קולט כלום" : m.db < -55 ? " · שקט" : " · קולט";
+    return m.name + lvl;
+  };
+  const draw = () => {
+    const def = list.find((m) => m.default);
+    fill(sel,
+      h("option", { value: "" }, `ברירת המחדל של Windows${def ? ` (${label(def)})` : ""}`),
+      ...list.map((m) => h("option", { value: m.id, selected: m.id === chosen }, label(m))));
+    sel.value = chosen || "";
+  };
+  const load = async (measure) => {
+    note.textContent = measure ? "בודק כל מיקרופון..." : "";
+    try {
+      const r = await api.get(`/api/mics${measure ? "?measure=1" : ""}`);
+      list = r.mics; chosen = r.chosen; draw();
+      note.textContent = measure ? "דבר עכשיו ולחץ שוב כדי לראות מי קולט אותך." : "";
+    } catch (e) { note.textContent = `לא הצלחתי לקרוא את המיקרופונים: ${e.message}`; }
+  };
+  sel.addEventListener("change", async () => {
+    const r = await act(() => api.put("/api/recorder/mic", { mic_id: sel.value || null }),
+      recState.running ? "המיקרופון הוחלף, ההקלטה ממשיכה" : "המיקרופון נשמר");
+    if (r) chosen = r.chosen;
+  });
+  load(true);
+  return h("div", { class: "field mic-pick" }, h("span", {}, "מיקרופון"),
+    h("div", { class: "row", style: "flex-wrap:nowrap" }, sel,
+      h("button", { class: "btn sm ghost", type: "button", title: "מודד כמה כל מיקרופון קולט עכשיו", onclick: () => load(true) }, icon("refresh"), "בדוק")),
+    note);
+}
+
 function capturePicker(cap, onChange, { thumbs = true } = {}) {
   const box = h("div", { class: "capture" });
   const draw = () => {
@@ -278,8 +314,67 @@ function capturePicker(cap, onChange, { thumbs = true } = {}) {
   return box;
 }
 
+/* Claude Code's own sign-in expires now and then; catch it before the meeting, not when the summary fails */
+function claudeLoginBanner() {
+  const box = h("div", { class: "hidden" });
+  const check = async (fresh) => {
+    let r;
+    try { r = await api.get(`/api/claude/status${fresh ? "?fresh=1" : ""}`); } catch { return; }
+    if (r.logged_in !== false) {
+      box.className = "hidden"; fill(box);
+      if (fresh) toast("Claude Code מחובר");
+      return;
+    }
+    box.className = "banner bad";
+    box.setAttribute("role", "alert");
+    fill(box, icon("alert"), h("div", { style: "flex:1" },
+      h("b", {}, "Claude Code לא מחובר"),
+      h("p", {}, "ההקלטה והתמלול עובדים, אבל בלי חיבור Claude לא יכתוב סיכום. כדי לחבר: פותחים PowerShell, מריצים ", h("code", { dir: "ltr" }, "claude"), ", כותבים בתוכו ", h("code", { dir: "ltr" }, "/login"), " ומתחברים בדפדפן.")),
+      h("button", { class: "btn sm", onclick: () => check(true) }, icon("refresh"), "בדוק שוב"));
+  };
+  check(false);
+  const t = setInterval(() => { if (!box.isConnected) clearInterval(t); else check(false); }, 60000);
+  return box;
+}
+
+/* before recording: make sure the microphone that will be used hears the room. A new webcam or dock can
+   become Windows' default microphone without anyone noticing, and then only the other side is recorded. */
+async function checkMicBeforeStart(btn) {
+  const was = btn?.textContent;
+  if (btn) btn.textContent = "בודק את המיקרופון...";
+  let r;
+  try { r = await api.get("/api/mics?measure=1"); } catch { return true; }  // can't measure: don't block the meeting
+  finally { if (btn) btn.textContent = was; }
+  const mics = r.mics || [];
+  const used = mics.find((m) => m.id === r.chosen) || mics.find((m) => m.default);
+  const alive = (m) => m.db != null && m.db > -80;
+  if (!used || alive(used)) return true;
+  const live = mics.filter(alive).sort((a, b) => b.db - a.db);
+  if (!live.length) {
+    return modal({
+      title: "אף מיקרופון לא קולט",
+      body: h("p", {}, `"${used.name}" ושאר המיקרופונים שקטים לגמרי. אולי המיקרופון מושתק בכפתור באוזניות או במחשב. אפשר להתחיל בכל זאת: אם מיקרופון יתחיל לקלוט באמצע, ההקלטה תעבור אליו לבד.`),
+      confirm: "התחל בכל זאת",
+    });
+  }
+  let pick = live[0].id;
+  const list = h("div", { class: "stack", style: "gap:6px" }, ...live.map((m) => h("label", { class: "row", style: "gap:8px;cursor:pointer" },
+    h("input", { type: "radio", name: "mic-pick", value: m.id, checked: m.id === pick, onchange: () => { pick = m.id; } }),
+    h("span", {}, m.name, h("span", { class: "muted small" }, m.db > -55 ? " · קולט" : " · שקט")))));
+  const ok = await modal({
+    title: "המיקרופון לא קולט כלום",
+    body: h("div", { class: "stack", style: "gap:10px" },
+      h("p", {}, `ההקלטה הייתה יוצאת מ-"${used.name}", והוא שקט לגמרי, כך שהקול שלך לא היה נקלט. המיקרופונים האלה כן קולטים:`),
+      list, h("p", { class: "muted small" }, "הבחירה נשמרת לפגישות הבאות. אפשר להחליף גם באמצע ההקלטה.")),
+    confirm: "הקלט מהמיקרופון הזה",
+  });
+  if (!ok) return false;
+  return !!(await act(() => api.put("/api/recorder/mic", { mic_id: pick })));
+}
+
 async function startMeeting(mid = null, btn = null, capture = null) {
   if (btn) btn.disabled = true;
+  if (!(await checkMicBeforeStart(btn))) { if (btn) btn.disabled = false; return; }
   const body = { ...(mid ? { mid } : {}), ...(capture ? { capture } : {}) };
   const m = await act(() => api.post("/api/live/start", body));
   if (btn) btn.disabled = false;
@@ -353,9 +448,10 @@ function homeView(s, highlight) {
     live ? h("a", { class: "btn primary hero-btn", href: `#/m/${s.recorder.meeting_id}` }, icon("back"), "חזרה לפגישה")
       : h("button", { class: "btn primary hero-btn", onclick: (e) => startMeeting(null, e.currentTarget, homeCapture) },
         h("span", { class: "rec-ico" }), "התחל פגישה"),
-    live ? null : h("div", { class: "hero-capture" }, capturePicker(homeCapture, () => {})));
+    live ? null : h("div", { class: "hero-capture" }, capturePicker(homeCapture, () => {}), micPicker()));
   return h("div", { class: "home" },
     h("section", { class: "stack" },
+      claudeLoginBanner(),
       hero,
       h("div", { class: "card" },
         h("div", { class: "card-head" }, icon("file"), h("h2", {}, "פגישות"), h("span", { class: "spacer" }),
@@ -601,6 +697,8 @@ function renderLive(M) {
           h("span", { style: "width:12px;height:12px;background:currentColor;border-radius:2px" }), "סיימתי את הפגישה")),
       h("div", { class: "card-body stack", style: "gap:8px;padding-top:0" },
         L.warn,
+        claudeLoginBanner(),
+        L.mic = h("details", { class: "live-capture" }, L.micSummary = h("summary", {}, "מיקרופון"), micPicker()),
         h("details", { class: "live-capture" }, h("summary", {}, "סוג הפגישה וצילום מסך (אפשר לשנות גם עכשיו)"),
           capturePicker(cap, save, { thumbs: false })),
         h("div", { class: "muted small" }, "כותבים הערות כאן למטה תוך כדי הפגישה. התמלול מתעדכן בלשונית בצד.", L.outputs)));
@@ -610,9 +708,19 @@ function renderLive(M) {
   const inPerson = s.expect_call === false;
   L.time.textContent = fmtTs(s.elapsed);
   fill(L.meters, meter("מיקרופון", s.mic_db, "mic"), inPerson ? null : meter("שיחה", s.sys_db, "speaker"));
-  fill(L.warn, s.sys_warning ? h("div", { class: "banner warn" }, icon("alert"), h("div", {},
-    h("b", {}, `כבר ${Math.floor(s.sys_quiet_sec / 60)} דקות לא נשמעת השיחה`),
-    h("p", {}, "ההקלטה ממשיכה. אם מדברים בשיחה ואתה שומע אותם, כנראה השיחה מושתקת או עוברת בהתקן שלא נקלט. אם זו פגישה פיזית, אפשר לשנות את סוג הפגישה למטה."))) : null);
+  L.micSummary.textContent = `מיקרופון: ${s.devices?.mic || ""} (אפשר להחליף גם עכשיו)`;
+  if (s.mic_warning && !L.micOpened) { L.mic.open = true; L.micOpened = true; }  // open the picker once when the mic is dead
+  const sw = s.mic_switched;
+  fill(L.warn,
+    sw && !s.mic_warning ? h("div", { class: "banner info" }, icon("mic"), h("div", {},
+      h("b", {}, `עברתי למיקרופון "${sw.to}"`),
+      h("p", {}, `"${sw.from}" לא קלט כלום, אז מדקה ${fmtTs(sw.at)} ההקלטה ממשיכה מ-"${sw.to}". אם זה לא המיקרופון הנכון, אפשר להחליף למטה.`))) : null,
+    s.mic_warning ? h("div", { class: "banner bad" }, icon("alert"), h("div", {},
+      h("b", {}, "המיקרופון לא קולט כלום"),
+      h("p", {}, `"${s.devices?.mic || "המיקרופון"}" שקט לגמרי כבר יותר מ-20 שניות, אז הקול שלך לא נקלט. בחר מיקרופון אחר למטה: ההקלטה ממשיכה והמעבר מיידי.`))) : null,
+    s.sys_warning ? h("div", { class: "banner warn" }, icon("alert"), h("div", {},
+      h("b", {}, `כבר ${Math.floor(s.sys_quiet_sec / 60)} דקות לא נשמעת השיחה`),
+      h("p", {}, "ההקלטה ממשיכה. אם מדברים בשיחה ואתה שומע אותם, כנראה השיחה מושתקת או עוברת בהתקן שלא נקלט. אם זו פגישה פיזית, אפשר לשנות את סוג הפגישה למטה."))) : null);
   const outputs = (s.devices?.outputs || []).filter((o) => o.live);
   const loud = outputs.filter((o) => o.db > -50);
   L.outputs.textContent = inPerson || !outputs.length ? ""

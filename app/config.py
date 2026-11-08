@@ -33,6 +33,7 @@ DEFAULTS = {
     "reviewer_name": "אור",
     "reviewer_email": "orl@surpass.co.il",
     "last_capture": None,  # the meeting type and monitors chosen last time
+    "mic_id": None,  # the microphone to record from; None = Windows' default
 }
 
 for d in (MEETINGS, BACKUPS, CHECKS):
