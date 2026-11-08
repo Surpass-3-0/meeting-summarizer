@@ -1513,13 +1513,15 @@ function renderFinish(M) {
 
   const body = [];
   if (d.status !== "approved") {
+    // same rule as the export: the folder, else the client's folder (an internal meeting can go to "כללי")
+    const noPlace = !d.details.folder && !d.details.client && d.details.meeting_type !== "internal";
+    const why = busy ? "אפשר לאשר כש-Claude יסיים את מה שהוא עושה עכשיו." : noPlace ? "כדי לאשר צריך לבחור לקוח בפרטי הפגישה (למעלה), כדי לדעת לאיזו תיקייה לשמור." : "";
     body.push(
       h("p", { class: "muted", style: "margin:0" }, "כשהסיכום מוכן: מאשרים, והכלי שומר את ה-Word בתיקיית הלקוח, לומד מהתיקונים שלך לפעם הבאה, ומוחק את כל ההקלטות, צילומי המסך והשמע המפוענח."),
       docRow,
       h("div", { class: "row" }, exportBtn,
         h("button", {
-          class: "btn primary", disabled: busy || !d.details.folder || (d.details.meeting_type !== "internal" && !d.details.client),
-          title: d.details.folder && (d.details.meeting_type === "internal" || d.details.client) ? "" : "צריך למלא לקוח ותיקייה בפרטי הפגישה",
+          class: "btn primary", disabled: !!why, title: why,
           onclick: async () => {
             const media = d.media || [];
             const total = media.reduce((a, f) => a + f.size, 0);
@@ -1533,7 +1535,8 @@ function renderFinish(M) {
             await flushSaves(M);
             act(() => api.post(`/api/meetings/${M.id}/approve`));
           },
-        }, icon("check"), "אשר וסיים")));
+        }, icon("check"), "אשר וסיים")),
+      why ? h("p", { class: "muted small", style: "margin:0" }, why) : null);
   } else {
     if (d.docx_stale) exportBtn.classList.add("primary");
     body.push(h("div", { class: "row" }, h("span", { class: "pill ok" }, icon("check"), "אושר"), h("span", { class: "muted small" }, (d.approved_at || "").replace("T", " "))), docRow,
