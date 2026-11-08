@@ -376,3 +376,14 @@ h3 { font-size: var(--fs); margin: 0; font-weight: 700; }
 .ask-inline { display: grid; gap: var(--s2); }
 .chat-card.drop { outline: 2px dashed var(--accent); outline-offset: -6px; }
 .banner code { font-family: Consolas, monospace; background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; unicode-bidi: isolate; }
+/* check before a meeting */
+.meter.big { min-width: 0; }
+.meter.big .meter-bar { height: 14px; border-radius: 7px; position: relative; }
+.meter-peak { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--ink-2); transition: inset-inline-start .1s linear; }
+.check-list { display: grid; gap: var(--s3); }
+.check-row { display: flex; gap: var(--s3); align-items: flex-start; }
+.check-row b { font-size: var(--fs-sm); }
+.check-row code { font-family: Consolas, monospace; background: var(--surface-2); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; unicode-bidi: isolate; }
+.banner.ok { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+.banner.ok p, .banner.info p { color: var(--ink); margin: var(--s1) 0 0; }
+.bad-text { color: var(--bad); }

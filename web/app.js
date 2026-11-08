@@ -189,7 +189,7 @@ function setPoll(fn, ms) {
 function renderNav(active) {
   const nav = document.getElementById("nav");
   fill(nav, 
-    ...[["#/", "file", "פגישות", "home"], ["#/storage", "drive", "אחסון", "storage"], ["#/lessons", "book", "לקחים והגדרות", "lessons"]]
+    ...[["#/", "file", "פגישות", "home"], ["#/check", "mic", "בדיקה לפני פגישה", "check"], ["#/storage", "drive", "אחסון", "storage"], ["#/lessons", "book", "לקחים והגדרות", "lessons"]]
       .map(([href, ic, label, key]) => h("a", { href, class: active === key ? "on" : "", "aria-current": active === key ? "page" : null },
         icon(ic), h("span", {}, label))));
 }
@@ -202,6 +202,7 @@ async function route() {
   renderRec();
   if (hash.startsWith("#/m/")) { renderNav("home"); return Meeting(decodeURIComponent(hash.slice(4))); }
   if (hash.startsWith("#/storage")) { renderNav("storage"); return Storage(); }
+  if (hash.startsWith("#/check")) { renderNav("check"); return Check(); }
   if (hash.startsWith("#/lessons")) { renderNav("lessons"); return Lessons(); }
   renderNav("home");
   const m = hash.match(/#rec=(.+)$/);
@@ -415,6 +416,167 @@ async function recLoop() {
   recTimer = setTimeout(recLoop, recState.running ? 500 : 5000);
 }
 
+/* ================= CHECK BEFORE A MEETING ================= */
+async function Check() {
+  await loadScreens();
+  if (!homeCapture) homeCapture = defaultCapture();
+  const seen = { mic: -120, sys: -120 };   // the loudest level heard since the page opened
+  const res = { tone: null, mictest: null, system: null };
+  const top = h("div");
+  const micMeter = h("div"), micHint = h("p", { class: "small muted", style: "margin:0" });
+  const sysMeter = h("div"), sysHint = h("p", { class: "small muted", style: "margin:0" });
+  const micResult = h("div", { class: "stack", style: "gap:8px" });
+  const toneResult = h("div");
+  const sysList = h("div", { class: "check-list" });
+  const recBanner = h("div");
+
+  const bigMeter = (db, peak) => {
+    const pct = (x) => Math.max(0, Math.min(100, ((x + 70) / 70) * 100));
+    return h("div", { class: `meter big ${db < -50 ? "quiet" : ""}`, title: `${Math.round(db)} dB` },
+      h("div", { class: "meter-bar" }, h("div", { class: "meter-fill", style: `width:${pct(db)}%` }),
+        h("div", { class: "meter-peak", style: `inset-inline-start:${pct(peak)}%` })));
+  };
+  const state = (ok, okText, badText, unknown = "לא נבדק") =>
+    ok == null ? ["neutral", unknown] : ok ? ["ok", okText] : ["bad", badText];
+
+  const drawTop = () => {
+    const sy = res.system;
+    const items = [
+      ["מיקרופון", ...state(seen.mic > -120 ? seen.mic > -80 : null, "קולט", "לא קולט", "בודק...")],
+      ["שמע השיחה", ...state(seen.sys > -50 ? true : res.tone ? res.tone.ok : null, "נקלט", "לא נקלט")],
+      ["Claude", ...state(sy ? sy.claude : null, "מחובר", "לא מחובר", "בודק...")],
+      ["תמלול", ...state(sy ? sy.model : null, "מוכן", "חסר מודל", "בודק...")],
+      ["Word", ...state(sy ? sy.word : null, "מוכן", "חסר", "בודק...")],
+      ["דיסק", ...state(sy ? sy.disk_ok : null, sy ? `${sy.disk_gb}GB פנויים` : "", sy ? `רק ${sy.disk_gb}GB` : "", "בודק...")],
+    ];
+    const bad = items.filter((x) => x[1] === "bad");
+    const pending = items.filter((x) => x[1] === "neutral");
+    fill(top, h("div", { class: `banner ${bad.length ? "bad" : pending.length ? "info" : "ok"}` },
+      icon(bad.length ? "alert" : "check"), h("div", { style: "flex:1" },
+        h("b", {}, bad.length ? `צריך לתקן: ${bad.map((x) => x[0]).join(", ")}` : pending.length ? "כמעט מוכן: נשאר לבדוק את מה שמסומן \"לא נבדק\"" : "הכול מוכן לפגישה"),
+        h("div", { class: "row", style: "gap:6px;margin-top:8px;flex-wrap:wrap" },
+          ...items.map(([name, cls, text]) => h("span", { class: `pill ${cls}` }, `${name}: ${text}`))))));
+  };
+
+  const levels = async () => {
+    const l = await api.get("/api/check/levels");
+    if (l.recording) {
+      fill(recBanner, h("div", { class: "banner warn" }, icon("alert"), h("div", {}, h("b", {}, "יש הקלטה פעילה"),
+        h("p", {}, "הבדיקה עובדת רק כשלא מקליטים. את המיקרופון אפשר להחליף גם בכרטיס ההקלטה בפגישה."))));
+      return;
+    }
+    fill(recBanner);
+    seen.mic = Math.max(seen.mic, l.mic.peak);
+    seen.sys = Math.max(seen.sys, l.system.peak);
+    fill(micMeter, bigMeter(l.mic.db, l.mic.peak));
+    const dead = l.mic.peak <= -80;
+    micHint.textContent = l.mic.error ? `שגיאה במיקרופון: ${l.mic.error}`
+      : dead ? `"${l.mic.name || "המיקרופון"}" לא קולט כלום. בחר מיקרופון אחר למעלה, או בדוק שהוא לא מושתק.`
+        : l.mic.peak <= -55 ? `"${l.mic.name}" קולט, אבל חלש. דבר בקול רגיל ותראה שהמד זז.`
+          : `"${l.mic.name}" קולט. כשאתה מדבר המד צריך לזוז.`;
+    micHint.className = `small ${dead || l.mic.error ? "bad-text" : "muted"}`;
+    fill(sysMeter, bigMeter(l.system.db, l.system.peak));
+    sysHint.textContent = l.system.peak > -50 ? `שמע נקלט עכשיו מ-"${l.system.name}".`
+      : "שקט כרגע. השמע צליל בדיקה, או נגן משהו במחשב, והמד צריך לזוז.";
+    drawTop();
+  };
+
+  const micTest = async (btn) => {
+    btn.disabled = true;
+    let left = 5;
+    const say = h("p", { class: "small", style: "margin:0" }, `מקליט ${left} שניות. דבר עכשיו, למשל: "בדיקה, אחת שתיים שלוש".`);
+    fill(micResult, say);
+    const timer = setInterval(() => {
+      left -= 1;
+      say.textContent = left > 0 ? `מקליט ${left} שניות. דבר עכשיו...` : "מתמלל את מה שהוקלט (בפעם הראשונה זה לוקח כחצי דקה)...";
+      if (left <= 0) clearInterval(timer);
+    }, 1000);
+    const r = await act(() => api.post("/api/check/mic-test"));
+    clearInterval(timer);
+    btn.disabled = false;
+    if (!r) { fill(micResult); return; }
+    res.mictest = r;
+    fill(micResult,
+      r.dead ? h("div", { class: "banner bad" }, icon("alert"), h("div", {}, h("b", {}, "לא נקלט כלום"),
+        h("p", {}, `"${r.device}" שקט לגמרי. בחר מיקרופון אחר למעלה ונסה שוב.`)))
+        : h("div", { class: `banner ${r.text ? "ok" : "warn"}` }, icon(r.text ? "check" : "alert"), h("div", { style: "flex:1" },
+          h("b", {}, r.text ? "זה מה שהתמלול שמע:" : "נקלט שמע, אבל לא זוהה דיבור"),
+          h("p", {}, r.text ? `"${r.text}"` : "דבר קרוב יותר למיקרופון ובקול רגיל, ונסה שוב."),
+          r.quiet ? h("p", { class: "muted small" }, "העוצמה חלשה. אם המיקרופון רחוק, כדאי לקרב אותו.") : null)),
+      r.dead ? null : h("div", { class: "row", style: "gap:8px" }, h("span", { class: "muted small" }, "ההקלטה עצמה:"),
+        h("audio", { controls: true, src: `/api/check/mic-test.wav?t=${Date.now()}`, style: "height:32px" })));
+    drawTop();
+  };
+
+  const tone = async (btn) => {
+    btn.disabled = true;
+    fill(toneResult, h("p", { class: "muted small", style: "margin:0" }, "משמיע צליל קצר..."));
+    const r = await act(() => api.post("/api/check/tone"));
+    btn.disabled = false;
+    if (!r) { fill(toneResult); return; }
+    res.tone = r;
+    fill(toneResult, h("div", { class: `banner ${r.ok ? "ok" : "bad"}` }, icon(r.ok ? "check" : "alert"), h("div", {},
+      h("b", {}, r.ok ? "הצליל נקלט" : "הצליל לא נקלט"),
+      h("p", {}, r.ok ? `מה שמתנגן ב-"${r.speaker}" נקלט, כך שהצד השני של השיחה יוקלט.`
+        : `הצליל הושמע ב-"${r.speaker}" אבל לא נקלט. בדוק שהרמקול לא מושתק ושזה ההתקן שדרכו אתה שומע את Teams.`))));
+    drawTop();
+  };
+
+  const loadSystem = async (btn) => {
+    if (btn) btn.disabled = true;
+    fill(sysList, h("p", { class: "muted small", style: "margin:0" }, "בודק..."));
+    res.system = await api.get("/api/check/system").catch(() => null);
+    if (btn) btn.disabled = false;
+    const sy = res.system || {};
+    const row = (ok, title, okText, badText) => h("div", { class: "check-row" },
+      h("span", { class: `pill ${ok ? "ok" : "bad"}` }, icon(ok ? "check" : "alert"), ok ? "תקין" : "לא תקין"),
+      h("div", {}, h("b", {}, title), h("p", { class: "muted small", style: "margin:2px 0 0" }, ...[].concat(ok ? okText : badText))));
+    fill(sysList,
+      row(sy.claude, "Claude Code מחובר", "Claude יוכל לבדוק את התמלול ולכתוב את הסיכום.",
+        ["לא מחובר, ולכן לא ייכתב סיכום (ההקלטה והתמלול כן עובדים). לחיבור: ב-PowerShell מריצים ", h("code", { dir: "ltr" }, "claude"),
+          ", בתוכו ", h("code", { dir: "ltr" }, "/login"), ", ואז \"בדוק שוב\"."]),
+      row(sy.model, "מודל התמלול", "המודל העברי שמור במחשב, התמלול יעבוד גם בלי אינטרנט.", "המודל לא הורד עדיין. הוא יורד בתמלול הראשון (1.5GB), אז כדאי שיהיה אינטרנט."),
+      row(sy.word, "בניית קובץ ה-Word", "הסקיל של הסיכום ו-Node מותקנים.", "חסר הסקיל meeting-summary, Node או הספרייה docx. ההוראות ב-README, \"התקנה מחדש\"."),
+      row(sy.disk_ok, "מקום בדיסק", `${sy.disk_gb}GB פנויים.`, `רק ${sy.disk_gb}GB פנויים. שעת הקלטה עם צילומי מסך תופסת כמה מאות MB.`));
+    drawTop();
+  };
+
+  const micBtn = h("button", { class: "btn", onclick: (e) => micTest(e.currentTarget) }, icon("mic"), "הקלט 5 שניות ובדוק");
+  const toneBtn = h("button", { class: "btn", onclick: (e) => tone(e.currentTarget) }, icon("speaker"), "השמע צליל בדיקה");
+  fill($app, h("div", { class: "stack check-page" },
+    h("div", { class: "page-head" }, h("div", {},
+      h("h1", {}, "בדיקה לפני פגישה"),
+      h("p", { class: "lead", style: "margin:8px 0 0" }, "דקה לפני שהפגישה מתחילה: שהמיקרופון קולט אותך, שהשיחה עצמה נקלטת, ושכל מה שצריך לסיכום מוכן. שום דבר מהבדיקה לא נשמר."))),
+    top, recBanner,
+    h("div", { class: "card" },
+      h("div", { class: "card-head" }, icon("mic"), h("h2", {}, "המיקרופון שלך")),
+      h("div", { class: "card-body stack", style: "gap:12px" },
+        micPicker(), micMeter, micHint,
+        h("div", { class: "row" }, micBtn, h("span", { class: "muted small" }, "מקליט ומריץ את אותו תמלול כמו בפגישה, כדי לראות שהמילים יוצאות נכון.")),
+        micResult)),
+    h("div", { class: "card" },
+      h("div", { class: "card-head" }, icon("speaker"), h("h2", {}, "שמע השיחה (הצד השני)")),
+      h("div", { class: "card-body stack", style: "gap:12px" },
+        h("p", { class: "muted small", style: "margin:0" }, "הכלי מאזין לכל התקני השמע של המחשב: רמקולים, אוזניות ו-Bluetooth."),
+        sysMeter, sysHint,
+        h("div", { class: "row" }, toneBtn), toneResult,
+        h("p", { class: "muted small", style: "margin:0" }, "בדיקה מלאה עם Teams: בהגדרות של Teams, \"התקנים\", לוחצים \"בצע שיחת ניסיון\". בזמן השיחה המד צריך לזוז."))),
+    h("div", { class: "card" },
+      h("div", { class: "card-head" }, icon("image"), h("h2", {}, "צילום מסך")),
+      h("div", { class: "card-body" }, capturePicker(homeCapture, () => {}))),
+    h("div", { class: "card" },
+      h("div", { class: "card-head" }, icon("sparkles"), h("h2", {}, "Claude, תמלול ו-Word"), h("span", { class: "spacer" }),
+        h("button", { class: "btn sm ghost", onclick: (e) => loadSystem(e.currentTarget) }, icon("refresh"), "בדוק שוב")),
+      h("div", { class: "card-body" }, sysList)),
+    h("div", { class: "row", style: "justify-content:center;padding:8px 0 24px" },
+      h("button", { class: "btn primary hero-btn", onclick: (e) => startMeeting(null, e.currentTarget, homeCapture) },
+        h("span", { class: "rec-ico" }), "התחל פגישה"))));
+  drawTop();
+  loadSystem();
+  await levels().catch(() => {});
+  setPoll(levels, 250);
+}
+
 /* ================= HOME ================= */
 async function Home(highlight) {
   let last = "";
@@ -444,7 +606,8 @@ function homeView(s, highlight) {
       h("p", { class: "hello" }, live ? "יש פגישה בהקלטה" : "מתחילים פגישה?"),
       h("p", { class: "lead", style: "margin:0" }, live
         ? "ההקלטה רצה. אפשר לחזור לפגישה כדי לכתוב הערות ולסיים."
-        : "לחיצה אחת מקליטה את השמע ומתמללת תוך כדי, ובפגישה ברשת גם שומרת צילום מסך של המסך שבחרת. בסוף לוחצים \"סיימתי\", משלימים הערות, ורק אז Claude כותב את הסיכום.")),
+        : "לחיצה אחת מקליטה את השמע ומתמללת תוך כדי, ובפגישה ברשת גם שומרת צילום מסך של המסך שבחרת. בסוף לוחצים \"סיימתי\", משלימים הערות, ורק אז Claude כותב את הסיכום."),
+      live ? null : h("a", { href: "#/check", class: "btn sm ghost", style: "margin-top:12px;width:fit-content" }, icon("mic"), "בדיקת מיקרופון, שמע ו-Claude לפני פגישה")),
     live ? h("a", { class: "btn primary hero-btn", href: `#/m/${s.recorder.meeting_id}` }, icon("back"), "חזרה לפגישה")
       : h("button", { class: "btn primary hero-btn", onclick: (e) => startMeeting(null, e.currentTarget, homeCapture) },
         h("span", { class: "rec-ico" }), "התחל פגישה"),

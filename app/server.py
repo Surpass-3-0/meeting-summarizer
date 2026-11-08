@@ -10,7 +10,7 @@ from fastapi import Body, FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import docx_review, frames, glossary, jobs, pipeline, transcribe
+from . import checkup, docx_review, frames, glossary, jobs, pipeline, transcribe
 from .claude_engine import lessons_file, logged_in
 from .config import (BACKUPS, CLIENTS_ROOT, DATA, GLOSSARY, HOME, LESSONS, MEETINGS, PORT, RECORDINGS_DIR, ROOT, clients,
                      save_settings, settings)
@@ -65,7 +65,11 @@ async def only_this_page(request, call_next):
     navigation = request.method == "GET" and request.headers.get("sec-fetch-mode") == "navigate"
     if (origin and origin not in LOCAL_ORIGINS) or (site in ("cross-site", "same-site") and not navigation):
         return Response("forbidden", status_code=403)
-    return await call_next(request)
+    response = await call_next(request)
+    if request.url.path.startswith("/static/") or request.url.path == "/":
+        # check for a newer version on every load (a cheap ETag check), so an update shows without Ctrl+F5
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 def _meeting(mid: str) -> dict:
@@ -383,6 +387,42 @@ def frame(mid: str, name: str):
 @app.get("/api/recorder")
 def rec_status():
     return recorder.status()
+
+
+@app.get("/api/check/levels")
+def check_levels():
+    """Live levels of the microphone and the call audio for the check page (stops when the page stops asking)."""
+    return checkup.monitor.levels()
+
+
+@app.post("/api/check/mic-test")
+def check_mic_test():
+    """Record 5 seconds from the microphone and transcribe them, as a meeting would."""
+    try:
+        return checkup.mic_test(5.0)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.get("/api/check/mic-test.wav")
+def check_mic_test_wav():
+    data = checkup.last_test_wav()
+    if not data:
+        raise HTTPException(404)
+    return Response(data, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/check/tone")
+def check_tone():
+    try:
+        return checkup.tone_test()
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.get("/api/check/system")
+def check_system():
+    return checkup.system()
 
 
 _login = {"at": 0.0, "value": None}
