@@ -661,6 +661,7 @@ def run_refine(mid: str, instruction: str, shown: str | None = None):
 
 def run_approve(mid: str):
     try:
+        jobs.update(mid, error=None)  # a failed earlier try (e.g. the file was open in Word) is no longer the news
         jobs.set_progress(mid, "approve", None, "בונה את המסמך הסופי")
         path = export.build(mid)
         jobs.set_progress(mid, "approve", None, "לומד מהתיקונים שלך לפעם הבאה")
@@ -686,6 +687,7 @@ def run_email(mid: str):
         m = jobs.load(mid)
         if not m.get("docx_path"):
             raise RuntimeError("קודם צריך לייצא את המסמך.")
+        jobs.update(mid, error=None)
         jobs.set_progress(mid, "email", None, "Claude כותב טיוטה ב-Outlook")
         body = claude_engine.email_draft(mid, m["docx_path"],
                                          on_event=lambda msg: jobs.set_progress(mid, "email", None, msg))
