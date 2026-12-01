@@ -121,6 +121,26 @@ function modal({ title, body, confirm = "אישור", danger = false, cancel = "
   });
 }
 
+/* Redraw part of the page without losing what the user is typing there: every input with data-keep gets back
+   its text, the focus and the cursor. */
+function keeping(root, draw) {
+  const was = {};
+  let focus = null, sel = null;
+  root.querySelectorAll("[data-keep]").forEach((el) => {
+    was[el.dataset.keep] = el.value;
+    if (el === document.activeElement) { focus = el.dataset.keep; try { sel = [el.selectionStart, el.selectionEnd]; } catch { /* no selection */ } }
+  });
+  draw();
+  root.querySelectorAll("[data-keep]").forEach((el) => {
+    const k = el.dataset.keep;
+    if (k in was && !el.value) el.value = was[k];
+    if (k !== focus) return;
+    el.focus({ preventScroll: true });
+    try { if (sel) el.setSelectionRange(...sel); } catch { /* no selection */ }
+  });
+}
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
 const pad = (n) => String(n).padStart(2, "0");
 function fmtTs(sec) {
   sec = Math.max(0, Math.floor(sec || 0));
@@ -175,15 +195,22 @@ function statusPill(m) {
   const [cls, label] = STATUS[m.status] || ["neutral", m.status];
   return h("span", { class: `pill ${cls}` }, label);
 }
-const STAGE = { check: "בדיקת שמע", frames: "תמונות", transcribe: "תמלול", review: "בדיקת תמלול", topics: "נושאים", draft: "טיוטה", refine: "עדכון", approve: "אישור", email: "מייל" };
+const STAGE = { export: "Word ו-PDF", check: "בדיקת שמע", frames: "תמונות", transcribe: "תמלול", review: "בדיקת תמלול", topics: "נושאים", draft: "טיוטה", refine: "עדכון", approve: "אישור", email: "מייל" };
 
 /* ---------- router and polling ---------- */
 let poll = null;
 let cleanup = null;
+let routeNo = 0;  // which page is shown; a page that finishes loading after the user left it must not draw
+let pollNo = 0;   // and a poll that was waiting for the server when the page changed must not go on
 function setPoll(fn, ms) {
   clearTimeout(poll);
-  const loop = async () => { try { await fn(); } catch (e) { console.warn(e); } poll = setTimeout(loop, typeof ms === "function" ? ms() : ms); };
-  poll = setTimeout(loop, typeof ms === "function" ? ms() : ms);
+  const mine = ++pollNo;
+  const wait = () => (typeof ms === "function" ? ms() : ms);
+  const loop = async () => {
+    try { await fn(); } catch (e) { console.warn(e); }
+    if (mine === pollNo) poll = setTimeout(loop, wait());
+  };
+  poll = setTimeout(loop, wait());
 }
 
 function renderNav(active) {
@@ -195,18 +222,38 @@ function renderNav(active) {
 }
 
 async function route() {
+  const mine = ++routeNo;
   clearTimeout(poll);
-  if (cleanup) { cleanup(); cleanup = null; }
+  pollNo += 1;
+  if (cleanup) {  // what was typed on the page we leave is saved before the next page reads it
+    const leave = cleanup;
+    cleanup = null;
+    await leave();
+    if (mine !== routeNo) return;
+  }
   const hash = location.hash || "#/";
   window.scrollTo(0, 0);
   renderRec();
-  if (hash.startsWith("#/m/")) { renderNav("home"); return Meeting(decodeURIComponent(hash.slice(4))); }
-  if (hash.startsWith("#/storage")) { renderNav("storage"); return Storage(); }
-  if (hash.startsWith("#/check")) { renderNav("check"); return Check(); }
-  if (hash.startsWith("#/lessons")) { renderNav("lessons"); return Lessons(); }
+  const here = () => mine === routeNo;
+  try { await page(hash, here); } catch (e) {
+    if (!here()) return;
+    clearTimeout(poll);
+    fill($app, h("div", { class: "page" }, h("div", { class: "banner err", role: "alert" }, icon("alert"),
+      h("div", { style: "flex:1" }, h("b", {}, "הדף לא נטען"), h("p", {}, e instanceof TypeError ? `השרת לא עונה, או שיש תקלה בדף (${e.message}). אם הכלי כבוי, מפעילים את start.bat.` : e.message)),
+      h("a", { class: "btn sm", href: "#/" }, "לרשימת הפגישות"),
+      h("button", { class: "btn sm", onclick: () => route() }, icon("refresh"), "לנסות שוב"))));
+    console.error(e);
+  }
+}
+
+async function page(hash, here) {
+  if (hash.startsWith("#/m/")) { renderNav("home"); return Meeting(decodeURIComponent(hash.slice(4)), here); }
+  if (hash.startsWith("#/storage")) { renderNav("storage"); return Storage(here); }
+  if (hash.startsWith("#/check")) { renderNav("check"); return Check(here); }
+  if (hash.startsWith("#/lessons")) { renderNav("lessons"); return Lessons(here); }
   renderNav("home");
   const m = hash.match(/#rec=(.+)$/);
-  return Home(m ? decodeURIComponent(m[1]) : null);
+  return Home(m ? decodeURIComponent(m[1]) : null, here);
 }
 window.addEventListener("hashchange", route);
 
@@ -231,16 +278,24 @@ function defaultCapture() {
 }
 let homeCapture = null;
 
-/* ----- summary style: formal for a client, technical for the team ----- */
-const STYLES = [["formal", "פורמלי (ללקוח)"], ["technical", "טכני (לצוות)"]];
-const styleOf = (d) => d.details.summary_style || (d.details.meeting_type === "internal" ? "technical" : "formal");
+/* ----- summary style: for a client (formal, or concise the way Or writes it), for the team, or as it went ----- */
+const STYLES = [["formal", "פורמלי (ללקוח)"], ["brief", "תמציתי (על פי אור)"], ["technical", "טכני (לצוות)"], ["natural", "טבעי (מהלך השיחה)"]];
+const STYLE_HINTS = {
+  formal: "ללקוח: הפורמט של Surpass, עם סעיפי תוכן, מה סוכם, נושאים פתוחים וטבלת משימות.",
+  brief: "ללקוח, קצר: כמו הסיכומים של אור לאגף תכנון ולאגף ביצוע. בערך עמוד: מטרת הפגישה, הנקודות שעלו במשפט אחד כל אחת וצעדים להמשך. בלי טבלת משימות.",
+  technical: "לצוות: כל הפרטים הטכניים, החלטות, שאלות פתוחות ומשימות בשם. ישיר וקצר.",
+  natural: "מה קרה בשיחה, חלק אחרי חלק, עם הדברים החשובים, ציטוטים ומה הלאה. בצבעי פסטל משלו, בגופנים של Surpass.",
+};
+const chosenStyle = (d) => d.details.summary_style
+  || (d.details.meeting_type === "internal" ? "technical" : window.__settings?.default_client_style || "formal");
+// a summary keeps the style it was written in; before there is one, the style chosen for the meeting
+const styleOf = (M) => M.summary?.style || chosenStyle(M.data);
 function stylePicker(M, onPick) {
-  const box = h("div", { class: "seg-toggle", role: "radiogroup", "aria-label": "סגנון הסיכום" });
-  const draw = () => fill(box, ...STYLES.map(([v, label]) => h("button", {
-    class: styleOf(M.data) === v ? "on" : "", role: "radio", "aria-checked": styleOf(M.data) === v,
-    onclick: () => { if (styleOf(M.data) === v) return; (onPick || ((x) => { M.data.details.summary_style = x; saveDetails(M); draw(); }))(v); },
+  const box = h("div", { class: "seg-toggle wrap", role: "radiogroup", "aria-label": "סגנון הסיכום" });
+  fill(box, ...STYLES.map(([v, label]) => h("button", {
+    class: styleOf(M) === v ? "on" : "", role: "radio", "aria-checked": String(styleOf(M) === v), title: STYLE_HINTS[v],
+    onclick: () => { if (styleOf(M) !== v) onPick(v); },
   }, label)));
-  draw();
   return box;
 }
 
@@ -257,7 +312,9 @@ function micPicker() {
     const def = list.find((m) => m.default);
     fill(sel,
       h("option", { value: "" }, `ברירת המחדל של Windows${def ? ` (${label(def)})` : ""}`),
-      ...list.map((m) => h("option", { value: m.id, selected: m.id === chosen }, label(m))));
+      ...list.map((m) => h("option", { value: m.id, selected: m.id === chosen }, label(m))),
+      chosen && !list.some((m) => m.id === chosen)
+        ? h("option", { value: chosen, disabled: true }, "המיקרופון שנבחר לא מחובר, אז יוקלט מברירת המחדל") : null);
     sel.value = chosen || "";
   };
   const load = async (measure) => {
@@ -285,7 +342,7 @@ function capturePicker(cap, onChange, { thumbs = true } = {}) {
   const draw = () => {
     const modes = h("div", { class: "seg-toggle", role: "radiogroup", "aria-label": "סוג הפגישה" },
       ...[["online", "פגישה ברשת"], ["in_person", "פגישה פיזית"]].map(([v, label]) => h("button", {
-        class: cap.mode === v ? "on" : "", role: "radio", "aria-checked": cap.mode === v,
+        class: cap.mode === v ? "on" : "", role: "radio", "aria-checked": String(cap.mode === v),
         onclick: () => {
           if (cap.mode === v) return;
           cap.mode = v;
@@ -417,8 +474,9 @@ async function recLoop() {
 }
 
 /* ================= CHECK BEFORE A MEETING ================= */
-async function Check() {
+async function Check(here) {
   await loadScreens();
+  if (!here()) return;
   if (!homeCapture) homeCapture = defaultCapture();
   const seen = { mic: -120, sys: -120 };   // the loudest level heard since the page opened
   const res = { tone: null, mictest: null, system: null };
@@ -574,16 +632,20 @@ async function Check() {
   drawTop();
   loadSystem();
   await levels().catch(() => {});
-  setPoll(levels, 250);
+  if (here()) setPoll(levels, 250);
 }
 
 /* ================= HOME ================= */
-async function Home(highlight) {
+async function Home(highlight, here) {
   let last = "";
   await loadScreens();
+  if (!here()) return;
   if (!homeCapture) homeCapture = defaultCapture();
   const draw = async () => {
     const s = await api.get("/api/state");
+    if (!here()) return;
+    window.__clients = s.clients;
+    window.__settings = s.settings;
     const key = JSON.stringify([s.recordings, s.backups, s.meetings, s.recorder.running]);
     if (key === last) return;
     last = key;
@@ -595,7 +657,7 @@ async function Home(highlight) {
     }
   };
   await draw();
-  setPoll(draw, 3000);
+  if (here()) setPoll(draw, 3000);
 }
 
 function homeView(s, highlight) {
@@ -618,6 +680,7 @@ function homeView(s, highlight) {
       hero,
       h("div", { class: "card" },
         h("div", { class: "card-head" }, icon("file"), h("h2", {}, "פגישות"), h("span", { class: "spacer" }),
+          h("button", { class: "btn sm", title: s.paths.summaries, onclick: () => openPath(s.paths.summaries) }, icon("folder"), "תיקיית הסיכומים"),
           h("button", {
             class: "btn sm", title: "פגישה שלא הוקלטה: מסכמים רק מההערות",
             onclick: async () => { const m = await act(() => api.post("/api/meetings", { notes_only: true })); if (m) location.hash = `#/m/${m.id}`; },
@@ -677,33 +740,133 @@ function meetingRow(m) {
     h("div", {},
       h("div", { class: "item-title" }, m.subject || `פגישה ${m.date || ""}`),
       h("div", { class: "item-sub" }, m.client ? h("span", {}, m.client) : null, h("span", { class: "num" }, m.date || ""))),
-    statusPill(m));
+    h("div", { class: "row", style: "justify-content:flex-end;gap:6px" },
+      m.record ? h("span", { class: "pill accent", title: m.record }, icon("loader", "spin"), "תיעוד מלא") : null,
+      m.media_left ? h("span", { class: "pill neutral", title: "ההקלטות והתמונות של הפגישה עוד שמורות. אפשר למחוק אותן בדף הפגישה, לא חובה." }, "יש קבצים למחיקה") : null,
+      statusPill(m)));
 }
 
 /* ================= MEETING ================= */
-async function Meeting(id) {
-  const M = { id, data: null, summary: null, serverSummary: "", tab: "transcript", search: "", saveTimer: null, el: {} };
+async function Meeting(id, here) {
+  const M = {
+    id, data: null, summary: null, serverSummary: "", tab: "transcript", search: "", saveTimer: null, el: {},
+    edits: { details: {} },  // what the user changed and the server has not confirmed yet
+    seq: 0,                  // goes up with every save: an answer the server gave before it is out of date
+    url: `/api/meetings/${encodeURIComponent(id)}`,
+  };
   let data;
-  try { data = await api.get(`/api/meetings/${encodeURIComponent(id)}`); } catch (e) {
-    fill($app, h("div", { class: "empty" }, e.message, " ", h("a", { href: "#/" }, "חזרה")));
+  try { data = await api.get(M.url); } catch (e) {
+    if (here()) fill($app, h("div", { class: "empty" }, e.message, " ", h("a", { href: "#/" }, "חזרה")));
     return;
   }
+  if (!here()) return;
+  M.here = here;
   buildMeeting(M, data);
-  setPoll(async () => {
-    if (document.hidden) return;
-    const d = await api.get(`/api/meetings/${encodeURIComponent(id)}`);
-    updateMeeting(M, d);
-  }, () => (M.data?.progress || ["processing", "recording"].includes(M.data?.status) ? 2000 : 4000));
-  const onKey = (e) => { if (e.key === "s" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveSummaryNow(M); } };
+  setPoll(() => (document.hidden ? null : refresh(M)),
+    () => (M.data?.progress || M.data?.record_progress || ["processing", "recording"].includes(M.data?.status) ? 2000 : 4000));
+  const onKey = (e) => { if (e.key === "s" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); flushSaves(M); } };
+  const onShow = () => { if (!document.hidden) refresh(M).catch(() => {}); };
+  const onLeave = () => leaveSaves(M);
   document.addEventListener("keydown", onKey);
-  cleanup = () => { document.removeEventListener("keydown", onKey); window.__onRec = null; flushSaves(M); };
+  document.addEventListener("visibilitychange", onShow);
+  window.addEventListener("pagehide", onLeave);
+  cleanup = async () => {
+    document.removeEventListener("keydown", onKey);
+    document.removeEventListener("visibilitychange", onShow);
+    window.removeEventListener("pagehide", onLeave);
+    window.__onRec = null;
+    await flushSaves(M);
+  };
+}
+
+/* ----- saving. The page is redrawn from the server every few seconds, so a change the user made is kept aside
+   until the server has it: a poll never undoes a tick or a word. ----- */
+function withEdits(M, d) {
+  Object.assign(d.details, M.edits.details);
+  for (const k of ["notes", "hotwords", "topics"]) if (k in M.edits) d[k] = M.edits[k];
+  return d;
+}
+function edit(M, change) {
+  if (change.details) Object.assign(M.edits.details, change.details);
+  for (const k of ["notes", "hotwords", "topics"]) if (k in change) M.edits[k] = change[k];
+  withEdits(M, M.data);
+  clearTimeout(M.editTimer);
+  M.editTimer = setTimeout(() => saveEdits(M), 400);
+}
+const editDetails = (M, details) => edit(M, { details });
+const hasEdits = (M) => Object.keys(M.edits.details).length || ["notes", "hotwords", "topics"].some((k) => k in M.edits);
+
+async function saveEdits(M) {
+  clearTimeout(M.editTimer);
+  if (M.saving) { await M.saving; }
+  if (!hasEdits(M)) return true;
+  const sent = JSON.parse(JSON.stringify(M.edits));
+  if (!Object.keys(sent.details).length) delete sent.details;
+  M.saving = (async () => {
+    try {
+      await api.patch(M.url, sent);
+      M.seq += 1;
+      // what changed again while this was on its way stays for the next save
+      for (const [k, v] of Object.entries(sent.details || {})) if (same(M.edits.details[k], v)) delete M.edits.details[k];
+      for (const k of ["notes", "hotwords", "topics"]) if (k in sent && same(M.edits[k], sent[k])) delete M.edits[k];
+      M.saveFailed = false;
+      return true;
+    } catch (e) {
+      if (!M.saveFailed) toast(`השמירה נכשלה, מנסה שוב: ${e.message}`, 6000);
+      M.saveFailed = true;
+      if (M.here?.()) M.editTimer = setTimeout(() => saveEdits(M), 3000);
+      return false;
+    }
+  })();
+  const ok = await M.saving;
+  M.saving = null;
+  if (ok && hasEdits(M)) { clearTimeout(M.editTimer); M.editTimer = setTimeout(() => saveEdits(M), 400); }
+  return ok;
+}
+
+async function flushSaves(M) {
+  if (M.saveTimer || M.savingSummary) await saveSummaryNow(M);
+  await saveEdits(M);
+}
+
+// the tab is closing: a request that outlives the page
+function leaveSaves(M) {
+  const body = { ...JSON.parse(JSON.stringify(M.edits)) };
+  if (!Object.keys(body.details).length) delete body.details;
+  if (M.saveTimer && M.summary) body.summary = M.summary;
+  if (!Object.keys(body).length) return;
+  fetch(M.url, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive: true }).catch(() => {});
+}
+
+async function refresh(M) {
+  const seq = M.seq;
+  const d = await api.get(M.url);
+  if (seq !== M.seq || !M.here()) return;  // something was saved meanwhile: this answer may not have it
+  updateMeeting(M, d);
+}
+// after an action: the page as it is now
+async function reload(M) {
+  M.seq += 1;
+  try { await refresh(M); } catch (e) { console.warn(e); }
+}
+// run an action that Claude or Word takes time for: show it at once, then follow the server
+async function start(M, url, body, stage, message) {
+  const r = await act(() => api.post(`${M.url}/${url}`, body || {}));
+  if (r) {
+    M.seq += 1;
+    const d = { ...M.data, error: null };
+    if (stage && r.started !== false) d.progress = { stage, pct: null, message };
+    updateMeeting(M, d);
+    reload(M);
+  }
+  return r;
 }
 
 function buildMeeting(M, d) {
   const E = M.el;
   E.title = h("h1", {});
-  E.client = h("span", { class: "pill neutral" });
-  E.steps = h("div", { class: "steps" });
+  E.clientPill = h("span", { class: "pill neutral" });
+  E.steps = h("ol", { class: "steps", "aria-label": "שלבי הפגישה" });
   E.banners = h("div", { class: "stack", style: "gap:8px" });
   E.stage = h("div", {});  // the live card while recording, the wrap-up card after it
   E.details = h("div", { class: "card" });
@@ -711,18 +874,20 @@ function buildMeeting(M, d) {
   E.summary = h("div", { class: "card" });
   E.chat = h("div", { class: "card chat-card hidden" });  // corrections with Claude, right under the summary
   E.finish = h("div", { class: "card" });
+  E.cleanup = h("div", { class: "card hidden" });  // deleting the recordings: a step of its own, after the approval
   E.media = h("div", { class: "card", style: "overflow:hidden" });
   E.panel = h("div", { class: "card panel" });
 
   fill($app,
     h("div", { class: "page-head" },
       h("a", { href: "#/", class: "btn ghost", "aria-label": "חזרה לכל הפגישות" }, icon("back"), "כל הפגישות"),
-      h("div", { class: "row" }, E.title, E.client), E.steps),
+      h("div", { class: "row" }, E.title, E.clientPill), E.steps),
     h("div", { class: "ws" },
-      h("section", { class: "stack" }, E.banners, E.stage, E.notes, E.details, E.summary, E.chat, E.finish),
+      h("section", { class: "stack" }, E.banners, E.stage, E.notes, E.details, E.summary, E.chat, E.finish, E.cleanup),
       h("aside", { class: "side" }, E.media, E.panel)));
 
   M.data = d;
+  M.summary = d.summary;  // the style of the summary decides how the rest is drawn
   renderHead(M);
   renderBanners(M);
   renderStage(M);
@@ -737,62 +902,74 @@ function buildMeeting(M, d) {
 }
 
 function updateMeeting(M, d) {
-  const prev = M.data;
-  if (M.pendingTopics) d.topics = M.pendingTopics;
+  const prev = M.drawn || M.data;
+  withEdits(M, d);
   M.data = d;
+  // a copy of what the page shows now, to compare the next answer with (M.data itself changes as the user edits)
+  M.drawn = { ...d, details: { ...d.details } };
+  const diff = (...keys) => keys.some((k) => !same(prev[k], d[k]));
   renderHead(M);
-  renderBanners(M);
-  const topicsChanged = JSON.stringify(prev.topics) !== JSON.stringify(d.topics);
-  if (topicsChanged) renderPanel(M, prev);
-  if (prev.status !== d.status || JSON.stringify(prev.sources) !== JSON.stringify(d.sources) || topicsChanged
-    || JSON.stringify(prev.transcript_fixed) !== JSON.stringify(d.transcript_fixed)
-    || !!prev.progress !== !!d.progress || prev.draft_requested !== d.draft_requested) renderStage(M);
-  if (JSON.stringify(prev.details) !== JSON.stringify(d.details) || JSON.stringify(prev.participants_seen) !== JSON.stringify(d.participants_seen)
-    || JSON.stringify(prev.sources) !== JSON.stringify(d.sources)) refreshDetails(M);
-  if (prev.notes !== d.notes && document.activeElement !== M.el.notesArea) M.el.notesArea.value = d.notes;
-  if (JSON.stringify(prev.sources) !== JSON.stringify(d.sources) || (prev.media || []).length !== (d.media || []).length
-    || prev.audio_check?.status !== d.audio_check?.status) renderMedia(M);
-  if (prev.transcript.length !== d.transcript.length || JSON.stringify(prev.questions) !== JSON.stringify(d.questions)
-    || JSON.stringify(prev.transcript_fixed) !== JSON.stringify(d.transcript_fixed) || prev.understanding !== d.understanding
-    || (prev.chat || []).length !== (d.chat || []).length || prev.frames.length !== d.frames.length
-    || JSON.stringify(prev.progress) !== JSON.stringify(d.progress)) renderPanel(M, prev);
+  if (diff("progress", "error", "audio_check", "status", "sources")) renderBanners(M);
+  if (diff("status", "sources", "topics", "transcript_fixed", "draft_requested", "has_draft") || !!prev.progress !== !!d.progress) renderStage(M);
+  if (diff("details", "participants_seen", "sources", "status", "looked_up", "hotwords") || (prev.media || []).length !== (d.media || []).length) refreshDetails(M);
+  if (document.activeElement !== M.el.notesArea && M.el.notesArea.value !== (d.notes || "")) M.el.notesArea.value = d.notes || "";
+  if (diff("sources", "audio_check", "purged") || (prev.media || []).length !== (d.media || []).length) renderMedia(M);
+  if (diff("topics", "questions", "transcript_fixed", "understanding", "frames", "progress")
+    || prev.transcript.length !== d.transcript.length || (prev.chat || []).length !== (d.chat || []).length) renderPanel(M, true);
   const s = JSON.stringify(d.summary);
   let firstDraft = false;
-  if (s !== M.serverSummary && !M.saveTimer) {
+  if (s !== M.serverSummary && !M.saveTimer && !M.savingSummary) {
     firstDraft = !M.summary && d.summary;
     setSummaryFromServer(M, d.summary);
+    renderStage(M);
     if (firstDraft) toast("הטיוטה מוכנה. אפשר לערוך אותה ישירות, או לבקש מ-Claude תיקונים בתיבה שמתחת לסיכום.");
   }
-  if (firstDraft || prev.status !== d.status || JSON.stringify(prev.questions) !== JSON.stringify(d.questions)
-    || (prev.chat || []).length !== (d.chat || []).length || JSON.stringify(prev.progress) !== JSON.stringify(d.progress)) renderChat(M, true);
-  if (prev.status !== d.status || prev.docx_path !== d.docx_path || JSON.stringify(prev.purged) !== JSON.stringify(d.purged)
-    || prev.email_body !== d.email_body || JSON.stringify(prev.media) !== JSON.stringify(d.media)
-    || !!prev.progress !== !!d.progress || prev.has_prev !== d.has_prev || prev.docx_stale !== d.docx_stale) {
+  if (firstDraft || diff("status", "questions", "progress") || (prev.chat || []).length !== (d.chat || []).length) renderChat(M, true);
+  if (firstDraft || diff("status", "docx_path", "pdf_path", "pdf_error", "purged", "email_body", "media", "has_prev", "docx_stale", "docx_edited",
+    "record_progress", "record_error", "has_record", "record_path", "transcript_path", "cleanup_skipped", "new_lessons", "approved_at")
+    || !!prev.progress !== !!d.progress || !same(place(prev), place(d))) {
     renderFinish(M);
     renderNotes(M, true);
     renderSummaryHead(M);
   }
+  lockEditor(M);
+}
+const place = (d) => [d.details.folder, d.details.client, d.details.meeting_type];
+
+/* Where the meeting is. One step is "now", and only one; the ones before it are done. */
+const STEPS = ["הקלטה", "תמלול ובדיקה", "סיום והערות", "סיכום", "אישור", "מחיקת קבצים"];
+function stepsOf(d) {
+  const stage = d.progress?.stage;
+  const rest = d.status === "recording" ? 0
+    : ["processing", "new"].includes(d.status) ? 1
+      : d.approved_at || d.status === "approved" ? ((d.media || []).length && !d.cleanup_skipped ? 5 : 6)
+        : d.status === "drafting" || d.summary ? 3 : 2;
+  const now = d.status === "recording" ? 0
+    : ["check", "frames", "transcribe", "review", "topics"].includes(stage) ? 1
+      : stage === "draft" || stage === "refine" ? 3
+        : stage === "approve" ? 4 : rest;
+  return STEPS.map((label, i) => ({ label, now: i === now, done: i !== now && (i < now || i < rest) }));
 }
 
 function renderHead(M) {
   const d = M.data, det = d.details;
   M.el.title.textContent = det.subject || `פגישה מ-${det.date}`;
   const internal = det.meeting_type === "internal";
-  M.el.client.textContent = internal ? "פנימית" : det.client || "";
-  M.el.client.classList.toggle("hidden", !internal && !det.client);
-  const stage = d.progress?.stage;
-  const working = ["recording", "processing", "new"].includes(d.status);
-  const steps = [
-    ["הקלטה", !working || d.status !== "recording" && d.sources.length > 0, d.status === "recording"],
-    ["תמלול ובדיקה", !working && (!!d.transcript_fixed || !d.transcript.length), ["check", "frames", "transcribe", "review"].includes(stage)],
-    ["סיום והערות", d.has_draft, d.status === "wrapup" && !stage],
-    ["סיכום", d.status === "approved", ["drafting", "review"].includes(d.status)],
-    ["אישור וניקוי", d.status === "approved" && !(d.media || []).length, d.status === "approved" && (d.media || []).length > 0],
-  ];
-  fill(M.el.steps, ...steps.map(([label, done, now], i) =>
-    h("span", { class: `step ${done ? "done" : now ? "now" : ""}` }, h("span", { class: "n" }, done ? icon("check") : i + 1), label)));
-  M.el.steps.querySelectorAll(".n svg").forEach((s) => { s.style.width = "12px"; s.style.height = "12px"; });
+  M.el.clientPill.textContent = internal ? "פנימית" : det.client || "";
+  M.el.clientPill.classList.toggle("hidden", !internal && !det.client);
+  const steps = stepsOf(d);
+  const key = JSON.stringify(steps);
+  if (key === M.stepsKey) return;
+  M.stepsKey = key;
+  fill(M.el.steps, ...steps.map((x, i) => h("li", { class: `step ${x.now ? "now" : x.done ? "done" : ""}`, "aria-current": x.now ? "step" : null },
+    h("span", { class: "n" }, x.done ? icon("check") : i + 1), x.label)));
+  M.el.steps.querySelectorAll(".n svg").forEach((svg) => { svg.style.width = "12px"; svg.style.height = "12px"; });
 }
+
+const RETRY = {
+  draft: "לנסות שוב לכתוב סיכום", refine: "לנסות שוב לתקן", approve: "לנסות שוב לאשר", email: "לנסות שוב ליצור טיוטה",
+  review: "לנסות שוב לבדוק את התמלול", topics: "לנסות שוב לחלק לנושאים", process: "להריץ שוב",
+};
 
 function renderBanners(M) {
   const d = M.data, out = [];
@@ -812,13 +989,17 @@ function renderBanners(M) {
     out.push(h("div", { class: "banner warn" }, icon("alert"), h("div", {}, h("b", {}, "השמע חלקי"), h("p", {}, ac.message))));
   }
   if (d.error && !d.progress) {
-    // a failure after transcription only needs the Claude step again, not the whole run
-    const processed = d.sources.every((s) => s.status === "done");
+    const action = d.error_action || (d.sources.some((s) => s.status === "pending") ? "process" : "draft");
     out.push(h("div", { class: "banner err", role: "alert" }, icon("alert"),
       h("div", { style: "flex:1" }, h("b", {}, "משהו נכשל"), h("p", { style: "margin:4px 0 0" }, d.error)),
-      processed
-        ? h("button", { class: "btn sm", onclick: () => act(() => api.post(`/api/meetings/${M.id}/draft`)) }, icon("refresh"), "לנסות שוב לכתוב סיכום")
-        : h("button", { class: "btn sm", onclick: () => act(() => api.post(`/api/meetings/${M.id}/reprocess`)) }, icon("refresh"), "להריץ שוב")));
+      h("button", {
+        class: "btn sm", onclick: async () => {
+          if (action === "draft" && M.summary && !(await confirmNewDraft())) return;
+          await flushSaves(M);
+          start(M, "retry");
+        },
+      }, icon("refresh"), RETRY[action] || "לנסות שוב"),
+      h("button", { class: "btn ghost icon", title: "הסתר את ההודעה", "aria-label": "הסתר את ההודעה", onclick: () => start(M, "dismiss-error") }, icon("x"))));
   }
   fill(M.el.banners, ...out);
   M.el.banners.classList.toggle("hidden", !out.length);
@@ -828,9 +1009,14 @@ function renderBanners(M) {
 function renderStage(M) {
   const d = M.data;
   if (d.status === "recording") return renderLive(M);
-  if (["wrapup", "ready", "processing", "new"].includes(d.status) && !d.has_draft) return renderWrapup(M);
+  if (["wrapup", "ready", "processing", "new"].includes(d.status) && !d.summary) return keeping(M.el.stage, () => renderWrapup(M));
   fill(M.el.stage);
 }
+
+const confirmNewDraft = () => modal({
+  title: "לכתוב טיוטה חדשה?", confirm: "כן, טיוטה חדשה",
+  body: h("p", { style: "margin:0" }, "הטיוטה החדשה תחליף את הסיכום הנוכחי, כולל העריכות שלך. אם רוצים רק לשנות משהו, עדיף לבקש מ-Claude בתיבה שמתחת לסיכום. אפשר לחזור לגרסה הקודמת ב\"בטל שינוי אחרון\"."),
+});
 
 function renderLive(M) {
   const s = recState;
@@ -891,13 +1077,7 @@ function renderLive(M) {
 }
 
 /* ----- topics: Claude splits the talk into small topics, the user keeps what belongs in the summary ----- */
-// the user's ticks win over a poll that lands before they are saved
-const saveTopicsNow = debounce(async (M) => {
-  const t = M.pendingTopics;
-  await act(() => api.patch(`/api/meetings/${M.id}`, { topics: t }));
-  if (M.pendingTopics === t) M.pendingTopics = null;
-}, 400);
-const saveTopics = (M) => { M.pendingTopics = M.data.topics; saveTopicsNow(M); };
+const saveTopics = (M) => edit(M, { topics: M.data.topics });
 const topicAt = (topics, seg) => {
   const t = (seg.start + (seg.end ?? seg.start)) / 2;
   return (topics || []).find((x) => x.start <= t && t < x.end);
@@ -908,9 +1088,7 @@ function topicsBox(M) {
   const busy = !!d.progress;
   const split = (label, cls = "btn sm") => h("button", {
     class: cls, disabled: busy, title: "Claude מחלק את השיחה לנושאים קטנים ומסמן מה שייך לסיכום",
-    onclick: () => act(() => api.post(`/api/meetings/${M.id}/topics`)).then((r) => {
-      if (r) { M.data.progress = { stage: "topics", message: "Claude מחלק את השיחה לנושאים" }; renderStage(M); renderBanners(M); }
-    }),
+    onclick: () => start(M, "topics", {}, "topics", "Claude מחלק את השיחה לנושאים"),
   }, icon("sparkles"), label);
   if (!topics.length) {
     if (!(d.transcript_fixed || []).length || busy) return null;
@@ -954,11 +1132,11 @@ function renderWrapup(M) {
     h("h3", {}, `קטעים שלא היו ברורים בתמלול (${unclear.length})`),
     h("p", { class: "muted small", style: "margin:0" }, "אם אתה זוכר מה נאמר, כתוב כאן. אפשר ללחוץ על הזמן כדי לשמוע. מה שלא תמלא, Claude לא יכניס לסיכום כעובדה."),
     ...shown.map(({ s, i }) => {
-      const inp = h("input", { class: "input", placeholder: "מה נאמר באמת?" });
+      const inp = h("input", { class: "input", placeholder: "מה נאמר באמת?", "data-keep": `seg-${i}` });
       const save = async () => {
         if (!inp.value.trim()) return;
-        const r = await act(() => api.post(`/api/meetings/${M.id}/segment`, { i, text: inp.value }), "נשמר");
-        if (r) { M.data = await api.get(`/api/meetings/${M.id}`); renderStage(M); renderPanel(M); }
+        const r = await act(() => api.post(`${M.url}/segment`, { i, text: inp.value }), "נשמר");
+        if (r) { inp.value = ""; reload(M); }
       };
       inp.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); });
       return h("div", { class: "q" },
@@ -972,17 +1150,19 @@ function renderWrapup(M) {
     unclear.length > shown.length ? h("button", { class: "btn ghost sm", style: "justify-self:start", onclick: () => { M.showAllUnclear = true; renderStage(M); } },
       `הצג את כל ${unclear.length} הקטעים`) : null) : null;
   const instr = h("textarea", {
-    class: "input", style: "min-height:64px",
+    class: "input", style: "min-height:64px", "data-keep": "instructions",
     placeholder: "למשל: תמציתי מאוד, להבהיר בדיוק אילו מסמכים אנחנו צריכים מהם",
-    oninput: (e) => { M.data.details.instructions = e.target.value; saveDetails(M); },
+    oninput: (e) => editDetails(M, { instructions: e.target.value }),
   });
   instr.value = d.details.instructions || "";
   const goButton = (cls) => h("button", {
     class: `btn primary ${cls}`, disabled: !!d.draft_requested,
-    onclick: async () => {
+    onclick: async (e) => {
+      e.currentTarget.disabled = true;
+      const btn = e.currentTarget;
       await flushSaves(M);
-      const r = await act(() => api.post(`/api/meetings/${M.id}/draft`));
-      if (r) { M.data.draft_requested = !r.started; if (r.started) M.data.progress = { stage: "draft", message: "Claude כותב טיוטה" }; renderStage(M); renderBanners(M); }
+      const r = await start(M, "draft", {}, "draft", "Claude כותב טיוטה");
+      if (!r) btn.disabled = false;
     },
   }, icon("sparkles"), d.draft_requested ? "הסיכום ייכתב כשהתמלול יסתיים" : busy ? "סיימתי, כתוב סיכום כשהתמלול יסתיים" : "סיימתי, כתוב סיכום");
   const go = goButton("hero-btn");
@@ -995,10 +1175,8 @@ function renderWrapup(M) {
       topicsBox(M),
       unclearBox,
       h("div", { class: "field" }, h("span", {}, "סגנון הסיכום"),
-        stylePicker(M, (x) => { M.data.details.summary_style = x; saveDetails(M); renderStage(M); }),
-        h("span", { class: "muted small" }, styleOf(d) === "technical"
-          ? "לצוות: כל הפרטים הטכניים, החלטות, שאלות פתוחות ומשימות בשם. ישיר וקצר."
-          : "ללקוח: הפורמט של Surpass, בטון של מזכירה שמסכמת דיון.")),
+        stylePicker(M, (x) => { editDetails(M, { summary_style: x }); renderStage(M); }),
+        h("span", { class: "muted small" }, STYLE_HINTS[styleOf(M)] || STYLE_HINTS.formal)),
       h("label", { class: "field" }, h("span", {}, "הנחיות לסיכום הזה (לא חובה)"), instr),
       h("div", { class: "row" }, go))));
 }
@@ -1010,12 +1188,9 @@ function renderNotes(M, onlyActions = false) {
   const btn = M.summary ? h("button", {
     class: "btn", disabled: busy,
     onclick: async () => {
-      if (!(await modal({
-        title: "לכתוב טיוטה חדשה?", confirm: "כן, טיוטה חדשה",
-        body: h("p", {}, "הטיוטה החדשה תחליף את הסיכום הנוכחי, כולל העריכות שלך. אם רוצים רק לשנות משהו, עדיף לבקש מ-Claude בלשונית בצד."),
-      }))) return;
+      if (!(await confirmNewDraft())) return;
       await flushSaves(M);
-      act(() => api.post(`/api/meetings/${M.id}/draft`));
+      start(M, "draft", {}, "draft", "Claude כותב טיוטה");
     },
   }, icon("sparkles"), "טיוטה חדשה מאפס") : null;
   const hint = d.status === "recording" ? "ההערות נשמרות תוך כדי. הן המקור העיקרי לסיכום."
@@ -1024,7 +1199,7 @@ function renderNotes(M, onlyActions = false) {
   if (onlyActions && M.el.notesActions) { fill(M.el.notesActions, h("span", { class: "muted small", style: "flex:1" }, hint), btn); return; }
   M.el.notesArea = h("textarea", {
     class: "input notes", placeholder: "ההערות שלך מהפגישה: מה הוחלט, מי אחראי על מה, מה חשוב ללקוח...",
-    oninput: (e) => { M.data.notes = e.target.value; saveNotes(M); },
+    oninput: (e) => edit(M, { notes: e.target.value }),
   });
   M.el.notesArea.value = d.notes || "";
   M.el.notesActions = h("div", { class: "row" }, h("span", { class: "muted small", style: "flex:1" }, hint), btn);
@@ -1032,13 +1207,6 @@ function renderNotes(M, onlyActions = false) {
     h("div", { class: "card-head" }, icon("file"), h("h2", {}, "ההערות שלך")),
     h("div", { class: "card-body stack", style: "gap:16px" }, M.el.notesArea, M.el.notesActions));
 }
-const saveNotes = debounce((M) => act(() => api.patch(`/api/meetings/${M.id}`, { notes: M.data.notes })), 600);
-
-async function flushSaves(M) {
-  if (M.saveTimer) await saveSummaryNow(M);
-  await api.patch(`/api/meetings/${M.id}`, { notes: M.data.notes, details: M.data.details, hotwords: M.data.hotwords }).catch(() => {});
-}
-
 /* ----- recordings of the meeting (in the details card) ----- */
 const KIND = { video: "הקלטת מסך", audio: "הקלטת שמע", live: "הקלטה של הכלי" };
 function sourcesBox(M) {
@@ -1077,8 +1245,7 @@ async function attachDialog(M) {
   for (const [i, f] of free.entries()) {
     if (checks[i].checked) await act(() => api.post(`/api/meetings/${M.id}/attach`, { path: f.path }));
   }
-  M.data = await api.get(`/api/meetings/${M.id}`);
-  renderStage(M); refreshDetails(M); renderMedia(M); renderHead(M);
+  reload(M);
 }
 
 /* ----- media side ----- */
@@ -1098,7 +1265,7 @@ function renderMedia(M) {
   const cur = list.find((s) => s.k === M.srcIdx);
   if (cur) {
     const video = cur.kind === "video";
-    M.player = h(video ? "video" : "audio", { class: video ? "player" : "audio-player", controls: true, preload: "metadata", src: `/api/meetings/${M.id}/media?i=${cur.k}` });
+    M.player = h(video ? "video" : "audio", { class: video ? "player" : "audio-player", controls: true, preload: "metadata", src: `${M.url}/media?i=${cur.k}` });
     M.player.addEventListener("timeupdate", () => onTime(M));
     kids.push(h("div", { style: video ? "" : "padding:16px" }, M.player));
     if (list.length > 1) {
@@ -1109,7 +1276,7 @@ function renderMedia(M) {
   } else {
     kids.push(h("div", { class: "card-body muted small" },
       d.status === "recording" ? "ההקלטה רצה. אפשר יהיה להאזין לה כשהפגישה תסתיים."
-        : d.purged ? "ההקלטות נמחקו אחרי האישור. התמלול, ההערות והסיכום נשארו." : d.sources.length ? "ההקלטה עוד בעיבוד." : "פגישה בלי הקלטה."));
+        : d.purged ? "ההקלטות נמחקו. התמלול, ההערות והסיכום נשארו." : d.sources.length ? "ההקלטה עוד בעיבוד." : "פגישה בלי הקלטה."));
   }
   const rep = cur && cur.check;
   if (rep && rep.levels && rep.levels.length) {
@@ -1190,15 +1357,14 @@ function onTime(M) {
 }
 
 /* ----- details ----- */
-const saveDetails = debounce((M) => act(() => api.patch(`/api/meetings/${M.id}`, { details: M.data.details, hotwords: M.data.hotwords })), 600);
-
 function renderDetails(M) {
   const d = M.data, det = d.details;
   const E = M.el;
   const inp = (key, attrs = {}) => {
     const el = h("input", {
       class: "input", value: det[key] || "", ...attrs,
-      oninput: (e) => { M.data.details[key] = e.target.value; renderHead(M); saveDetails(M); },
+      oninput: (e) => { editDetails(M, { [key]: e.target.value }); renderHead(M); },
+      onchange: () => renderFinish(M),
     });
     el.dataset.key = key;
     return el;
@@ -1206,49 +1372,87 @@ function renderDetails(M) {
   E.client = inp("client", { placeholder: "כפי שיופיע במסמך, למשל נתיבי ישראל" });
   E.clientField = h("label", { class: "field" }, h("span", {}, "לקוח (בעל הפרויקט, לא ספק שעובד מולו)"), E.client);
   E.type = h("div", { class: "seg-toggle", role: "radiogroup", "aria-label": "סוג הפגישה" });
-  const drawType = () => {
+  E.drawType = () => {
     const t = M.data.details.meeting_type || "client";
-    fill(E.type, [["client", "עם לקוח"], ["internal", "פנימית של Surpass"]].map(([v, label]) => h("button", {
-      class: t === v ? "on" : "", role: "radio", "aria-checked": t === v,
-      onclick: () => { M.data.details.meeting_type = v; drawType(); renderHead(M); renderFinish(M); saveDetails(M); },
-    }, label)));
+    if (E.typeShown !== t) {
+      E.typeShown = t;
+      fill(E.type, [["client", "עם לקוח"], ["internal", "פנימית של Surpass"]].map(([v, label]) => h("button", {
+        class: t === v ? "on" : "", role: "radio", "aria-checked": t === v,
+        onclick: () => { editDetails(M, { meeting_type: v }); E.drawType(); renderHead(M); renderStage(M); renderFinish(M); },
+      }, label)));
+    }
     E.clientField.classList.toggle("hidden", t === "internal");
   };
-  E.drawType = drawType;
-  drawType();
-  E.folderSel = h("select", {
-    class: "input", onchange: (e) => { M.data.details.folder = e.target.value; renderFinish(M); saveDetails(M); },
-  }, h("option", { value: "" }, "בחר תיקייה"), ...(window.__clients || []).map((c) => h("option", { value: c, selected: c === det.folder }, c)));
+  E.drawType();
+  E.folderSel = h("select", { class: "input" });
+  E.drawFolders = () => {
+    const cur = M.data.details.folder || "";
+    const names = [...new Set([...(window.__clients || []), ...(cur ? [cur] : [])])].sort((a, b) => a.localeCompare(b, "he"));
+    const key = JSON.stringify([names, cur]);
+    if (E.foldersKey !== key) {
+      E.foldersKey = key;
+      fill(E.folderSel, h("option", { value: "" }, "בחר תיקייה"), ...names.map((c) => h("option", { value: c }, c)),
+        h("option", { value: "+" }, "תיקייה חדשה..."));
+    }
+    E.folderSel.value = cur;
+  };
+  E.folderSel.addEventListener("change", async () => {
+    let v = E.folderSel.value;
+    if (v === "+") v = (await askFolder()) ?? (M.data.details.folder || "");
+    editDetails(M, { folder: v });
+    E.drawFolders();
+    renderFinish(M);
+  });
+  E.drawFolders();
   E.subject = inp("subject", { placeholder: "יתמלא מהיומן אם הפגישה נמצאה" });
   E.date = inp("date", { class: "input ltr num", style: "text-align:right", placeholder: "DD.MM.YYYY" });
   E.people = h("div", { class: "chips" });
   E.sources = h("div", {});
-  fill(E.sources, sourcesBox(M));
+  E.organizer = h("span", { class: "muted small" });
   E.hot = h("input", {
     class: "input", value: d.hotwords || "", placeholder: "למשל: קריא אישו, Creatio, מכרזים",
-    oninput: (e) => { M.data.hotwords = e.target.value; saveDetails(M); },
+    oninput: (e) => edit(M, { hotwords: e.target.value }),
   });
-  const canRetranscribe = d.status !== "recording" && (d.media || []).some((x) => x.path.endsWith(".npy") || x.kind === "recording" || x.path.endsWith(".wav"));
-  fill(E.details, 
-    h("div", { class: "card-head" }, icon("calendar"), h("h2", {}, "פרטי הפגישה"), h("span", { class: "spacer" }),
-      d.details.organizer ? h("span", { class: "muted small" }, `מזמין: ${d.details.organizer}`) : null),
+  E.again = h("span", {});
+  E.drawRest = () => {
+    const x = M.data;
+    const key = JSON.stringify([x.sources, x.status, recState.running]);
+    if (E.sourcesKey !== key) { E.sourcesKey = key; fill(E.sources, sourcesBox(M)); }
+    E.organizer.textContent = x.details.organizer ? `מזמין: ${x.details.organizer}` : "";
+    const can = x.status !== "recording" && (x.media || []).some((f) => f.path.endsWith(".npy") || f.kind === "recording" || f.path.endsWith(".wav"));
+    if (E.canAgain === can) return;
+    E.canAgain = can;
+    fill(E.again, can ? h("button", {
+      class: "btn", title: "מתמלל שוב עם השמות והמונחים, בערך שליש מאורך ההקלטה",
+      onclick: async () => { await flushSaves(M); start(M, "retranscribe", {}, "transcribe", "מתחיל תמלול מחדש"); },
+    }, icon("refresh"), "תמלל מחדש") : null);
+  };
+  fill(E.details,
+    h("div", { class: "card-head" }, icon("calendar"), h("h2", {}, "פרטי הפגישה"), h("span", { class: "spacer" }), E.organizer),
     h("div", { class: "card-body stack", style: "gap:16px" },
       h("div", { class: "field" }, h("span", {}, "סוג הפגישה"), E.type),
       h("div", { class: "grid2" },
         E.clientField,
-        h("label", { class: "field" }, h("span", {}, "תיקייה לשמירה (בתוך C:\\Surpass)"), E.folderSel)),
+        h("label", { class: "field" }, h("span", {}, "לאיזו תיקייה בסיכומי הפגישות"), E.folderSel)),
       h("div", { class: "grid2" },
         h("label", { class: "field" }, h("span", {}, "שם הפגישה בזימון"), E.subject),
         h("label", { class: "field" }, h("span", {}, "תאריך"), E.date)),
       h("div", { class: "field" }, h("span", {}, "מי השתתף בפועל? (מסומנים ייכנסו לשורת המשתתפים)"), E.people),
       E.sources,
       h("div", { class: "field" }, h("span", {}, "שמות ומונחים שהתמלול צריך להכיר (מופרדים בפסיק)"),
-        h("div", { class: "row", style: "flex-wrap:nowrap" }, E.hot,
-          canRetranscribe ? h("button", {
-            class: "btn", title: "מתמלל שוב עם השמות והמונחים, בערך שליש מאורך ההקלטה",
-            onclick: () => act(() => api.post(`/api/meetings/${M.id}/retranscribe`), "התמלול התחיל מחדש"),
-          }, icon("refresh"), "תמלל מחדש") : null))));
+        h("div", { class: "row", style: "flex-wrap:nowrap" }, E.hot, E.again))));
+  E.drawRest();
   renderPeople(M);
+}
+
+async function askFolder() {
+  const name = h("input", { class: "input", placeholder: "שם הלקוח או הפרויקט", autofocus: true });
+  const ok = await modal({
+    title: "תיקייה חדשה בסיכומי הפגישות", confirm: "צור",
+    body: h("label", { class: "field" }, h("span", {}, "שם התיקייה"), name),
+  });
+  const v = name.value.replace(/[<>:"/\\|?*]/g, "-").trim().replace(/[. ]+$/, "");
+  return ok && v ? v : null;
 }
 
 function renderPeople(M) {
@@ -1258,28 +1462,34 @@ function renderPeople(M) {
   // names from the video are Hebrew and the invite's are usually English, so they cannot be matched up;
   // suggest them only when there is no invite to pick from
   const seen = invitees.length ? [] : (M.data.participants_seen || []);
-  const extra = [...attended].filter((a) => !invitees.includes(a));
+  // a name added by hand stays in the list when it is unticked, so one wrong click does not make it vanish
+  M.names = new Set([...(M.names || []), ...attended]);
+  const extra = [...M.names].filter((n) => !invitees.includes(n));
+  const searching = M.data.recorded_start && !M.data.looked_up && Date.now() - new Date(M.data.recorded_start) < 5 * 60000;
+  const key = JSON.stringify([invitees, [...attended].sort(), extra, seen, !!searching]);
+  if (key === M.peopleKey) return;  // nothing to change: never touch the list under the user's mouse
+  M.peopleKey = key;
   const toggle = (name, on) => {
     const set = new Set(M.data.details.attended || []);
     on ? set.add(name) : set.delete(name);
-    M.data.details.attended = [...set];
-    saveDetails(M); renderPeople(M);
+    editDetails(M, { attended: [...set] });
+    renderPeople(M);
   };
   const chip = (name, label, cls = "") => h("label", { class: `chip ${attended.has(name) ? "on" : ""} ${cls}` },
-    h("input", { type: "checkbox", checked: attended.has(name), onchange: (e) => toggle(name, e.target.checked) }), label);
+    h("input", { type: "checkbox", checked: attended.has(name), "data-keep": `p-${name}`, onchange: (e) => toggle(name, e.target.checked) }), label);
+  const addName = (el) => { const v = el.value.trim(); if (!v) return; el.value = ""; toggle(v, true); };
   const add = h("input", {
-    class: "input", placeholder: "הוסף שם", style: "width:140px;min-height:32px",
-    onkeydown: (e) => { if (e.key === "Enter" && e.target.value.trim()) { toggle(e.target.value.trim(), true); } },
+    class: "input", placeholder: "הוסף שם", style: "width:140px;min-height:32px", "data-keep": "add-name",
+    onkeydown: (e) => { if (e.key === "Enter") { e.preventDefault(); addName(e.target); } },
+    onchange: (e) => addName(e.target),  // leaving the field adds it too
   });
-  fill(M.el.people, 
+  keeping(M.el.people, () => fill(M.el.people,
+    !invitees.length && !extra.length && !seen.length ? h("span", { class: "muted small", style: "align-self:center" },
+      searching ? "מחפש את הפגישה ביומן..." : M.data.recorded_start ? "הפגישה לא נמצאה ביומן. אפשר להוסיף שמות ידנית." : "אין זימון. אפשר להוסיף שמות ידנית.") : null,
     ...invitees.map((n) => chip(n, firstName(n))),
     ...extra.map((n) => chip(n, n)),
-    ...seen.filter((n) => !attended.has(n)).map((n) => chip(n, `${n} (מהווידאו)`, "suggest")),
-    add);
-  if (!invitees.length && !extra.length && !seen.length) {
-    M.el.people.prepend(h("span", { class: "muted small", style: "align-self:center" },
-      M.data.recorded_start ? "מחפש את הפגישה ביומן..." : "אין זימון. אפשר להוסיף שמות ידנית."));
-  }
+    ...seen.filter((n) => !extra.includes(n)).map((n) => chip(n, `${n} (מהווידאו)`, "suggest")),
+    add));
 }
 
 function refreshDetails(M) {
@@ -1287,9 +1497,10 @@ function refreshDetails(M) {
   for (const el of [M.el.subject, M.el.date, M.el.client]) {
     if (document.activeElement !== el && el.value !== (det[el.dataset.key] || "")) el.value = det[el.dataset.key] || "";
   }
-  if (document.activeElement !== M.el.folderSel) M.el.folderSel.value = det.folder || "";
+  if (document.activeElement !== M.el.hot && M.el.hot.value !== (M.data.hotwords || "")) M.el.hot.value = M.data.hotwords || "";
+  if (document.activeElement !== M.el.folderSel) M.el.drawFolders();
   M.el.drawType();
-  fill(M.el.sources, sourcesBox(M));
+  M.el.drawRest();
   renderPeople(M);
 }
 
@@ -1364,7 +1575,7 @@ function transcriptPanel(M) {
     h("span", { style: "flex:1" }),
     h("button", {
       class: "btn sm", disabled: busy, title: "Claude עובר על התמלול עם התמונות מהווידאו וההערות, מתקן שמות ומונחים ומזהה מי דיבר",
-      onclick: () => act(() => api.post(`/api/meetings/${M.id}/review`)),
+      onclick: () => start(M, "review", {}, "review", "Claude בודק ומתקן את התמלול"),
     }, icon("sparkles"), fixed ? "בדוק שוב" : "בדוק עם Claude")) : null;
   return [h("div", { class: "tsearch" }, M.el.searchBox, bar), M.el.panelBody];
 }
@@ -1387,13 +1598,13 @@ function renderChat(M, keep) {
   card.classList.toggle("hidden", !M.summary);
   if (!M.summary) return;
   // keep what the user typed, and the focus, across re-renders
-  const draftAsk = keep ? M.el.askArea?.value || "" : "";
-  const answers = {};
-  card.querySelectorAll("[data-q]").forEach((el) => { if (el.value) answers[el.dataset.q] = el.value; });
-  const focusedQ = document.activeElement?.dataset?.q;
-  const askFocused = document.activeElement === M.el.askArea;
+  if (keep) return keeping(card, () => drawChat(M, card));
+  drawChat(M, card);
+}
 
-  const busyClaude = d.progress && ["review", "topics", "draft", "refine", "email"].includes(d.progress.stage);
+function drawChat(M, card) {
+  const d = M.data;
+  const busyClaude = !!d.progress;  // whatever runs, the next correction has to wait for it
   const approved = d.status === "approved";
   const qs = d.questions || [];
   const qBox = qs.length ? h("div", { class: "qs" },
@@ -1402,12 +1613,13 @@ function renderChat(M, keep) {
       h("div", { class: "q-text" }, q.text),
       h("div", { class: "row" },
         parseTs(q.at) != null ? h("button", { class: "btn sm ghost", onclick: () => seek(M, parseTs(q.at)), title: "קפוץ לרגע הזה בהקלטה" }, icon("video"), h("span", { class: "num ltr" }, q.at)) : null,
-        h("input", { class: "input", "data-q": i, placeholder: "תשובה (אפשר לדלג)", value: answers[i] || "", onkeydown: (e) => { if (e.key === "Enter") sendAnswers(); } })))),
+        h("input", { class: "input", "data-q": i, "data-keep": `q-${q.text}`, placeholder: "תשובה (אפשר לדלג)", onkeydown: (e) => { if (e.key === "Enter") sendAnswers(); } })))),
     h("button", { class: "btn", style: "justify-self:start", disabled: busyClaude, onclick: () => sendAnswers() }, icon("send"), "שלח תשובות")) : null;
   function sendAnswers() {
     const lines = [];
     card.querySelectorAll("[data-q]").forEach((el) => { if (el.value.trim()) lines.push(`- ${qs[+el.dataset.q].text}\n  תשובה: ${el.value.trim()}`); });
     if (!lines.length) return toast("לא מולאה אף תשובה");
+    if (M.data.progress) return toast("Claude עוד עובד. אפשר לשלוח כשיסיים.");
     refine(M, `תשובות לשאלות שלך:\n${lines.join("\n")}\nעדכן את הסיכום בהתאם.`);
   }
 
@@ -1417,17 +1629,16 @@ function renderChat(M, keep) {
   const activity = busyClaude ? h("div", { class: "activity", "aria-live": "polite" }, icon("loader", "spin"), d.progress.message) : null;
 
   M.el.askArea = h("textarea", {
-    class: "input", style: "min-height:72px",
+    class: "input", style: "min-height:72px", "data-keep": "ask",
     placeholder: "מה לתקן? למשל: \"תקצר את סעיף 2\", \"את זה אמרה סהר ולא ויטלי\", \"תוסיף שסוכם להיפגש שוב בשבוע הבא\"",
-    disabled: busyClaude,
     onkeydown: (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) send(); },
   });
-  M.el.askArea.value = draftAsk;
-  function send() {
-    const t = M.el.askArea.value.trim();
+  async function send() {
+    const area = M.el.askArea, t = area.value.trim();
     if (!t) return;
-    M.el.askArea.value = "";
-    refine(M, t);
+    if (M.data.progress) return toast("Claude עוד עובד. אפשר לשלוח כשיסיים.");
+    area.value = "";
+    if (!(await refine(M, t)) && !M.el.askArea.value) M.el.askArea.value = t;  // not sent: the text is not lost
   }
   // a summary someone corrected in Word (tracked changes, comments): Claude applies it
   const upload = async (f) => {
@@ -1437,16 +1648,12 @@ function renderChat(M, keep) {
     const fd = new FormData();
     fd.append("file", f);
     const r = await act(async () => {
-      const res = await fetch(`/api/meetings/${M.id}/refine-docx`, { method: "POST", body: fd });
+      const res = await fetch(`${M.url}/refine-docx`, { method: "POST", body: fd });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(j.detail || res.statusText);
       return j;
     });
-    if (r) {
-      M.data.progress = { stage: "refine", message: "Claude עובר על התיקונים מהקובץ" };
-      M.data.chat = [...(M.data.chat || []), { role: "user", text: r.shown }];
-      renderChat(M, true); renderBanners(M);
-    }
+    if (r) reload(M);
   };
   const picker = h("input", { type: "file", accept: ".docx", class: "hidden", onchange: (e) => { upload(e.target.files[0]); e.target.value = ""; } });
   card.ondragover = (e) => { if (busyClaude) return; e.preventDefault(); card.classList.add("drop"); };
@@ -1456,7 +1663,7 @@ function renderChat(M, keep) {
     h("div", { class: "card-head" }, icon("sparkles"), h("h2", {}, "תיקונים עם Claude")),
     h("div", { class: "card-body stack", style: "gap:12px" },
       h("p", { class: "muted small", style: "margin:0" }, approved
-        ? "הסיכום כבר אושר, ואפשר עדיין לתקן. כל שינוי של Claude מעדכן גם את קובץ ה-Word."
+        ? "הסיכום כבר אושר, ואפשר עדיין לתקן. כל שינוי של Claude מעדכן גם את קובצי ה-Word וה-PDF."
         : "כתוב מה לשנות, וכמה פעמים שצריך. העריכות הידניות שלך במסמך נשמרות. כשהסיכום מוכן, מאשרים למטה."),
       M.el.chatLog, qBox, activity,
       h("div", { class: "ask-inline" }, M.el.askArea,
@@ -1468,18 +1675,17 @@ function renderChat(M, keep) {
           }, icon("fileDown"), "צרף Word עם תיקונים"),
           h("button", { class: "btn primary", disabled: busyClaude, onclick: send }, icon("send"), "בקש תיקון")))));
   if (M.el.chatLog) M.el.chatLog.scrollTop = M.el.chatLog.scrollHeight;
-  if (focusedQ) card.querySelector(`[data-q="${focusedQ}"]`)?.focus();
-  if (askFocused) M.el.askArea.focus();
 }
 
 async function refine(M, instruction) {
   await flushSaves(M);
-  const r = await act(() => api.post(`/api/meetings/${M.id}/refine`, { instruction }));
+  const r = await act(() => api.post(`${M.url}/refine`, { instruction }));
   if (r) {
-    M.data.progress = { stage: "refine", message: "Claude מעדכן את הסיכום" };
-    M.data.chat = [...(M.data.chat || []), { role: "user", text: instruction }];  // show it right away
-    renderChat(M, true); renderBanners(M);
+    M.seq += 1;
+    const said = { role: "user", text: instruction };  // show it right away
+    updateMeeting(M, { ...M.data, error: null, chat: [...(M.data.chat || []), said], progress: { stage: "refine", pct: null, message: "Claude מעדכן את הסיכום" } });
   }
+  return r;
 }
 
 function framesPanel(M) {
@@ -1488,7 +1694,7 @@ function framesPanel(M) {
       const m = f.match(/f_(\d\d)-(\d\d)-(\d\d)/);
       const t = m ? +m[1] * 3600 + +m[2] * 60 + +m[3] : 0;
       return h("figure", { onclick: () => seek(M, t + 1), tabindex: 0, onkeydown: (e) => { if (e.key === "Enter") seek(M, t + 1); } },
-        h("img", { src: `/api/meetings/${M.id}/frames/${f}`, loading: "lazy", alt: `תמונה מדקה ${fmtTs(t)}` }),
+        h("img", { src: `${M.url}/frames/${f}`, loading: "lazy", alt: `תמונה מדקה ${fmtTs(t)}` }),
         h("figcaption", { class: "num" }, fmtTs(t)));
     })));
   return [h("div", { class: "muted small", style: "padding:8px 16px" }, "Claude מסתכל על התמונות כדי לזהות משתתפים ומי מדבר."), M.el.panelBody];
@@ -1497,8 +1703,29 @@ function framesPanel(M) {
 /* ----- summary editor ----- */
 function setSummaryFromServer(M, s) {
   M.serverSummary = JSON.stringify(s);
-  M.summary = s ? JSON.parse(JSON.stringify(s)) : null;
+  M.summary = s ? tidySummary(JSON.parse(JSON.stringify(s))) : null;
   renderSummary(M);
+  lockEditor(M);
+}
+
+// shapes the editor does not know, as the plain lines it does
+function tidySummary(s) {
+  s.sections = (s.sections || []).filter((x) => x && typeof x === "object");
+  for (const sec of s.sections) {
+    sec.items = (sec.items || []).filter((it) => it != null).map((it) => (typeof it === "object" ? it : String(it)))
+      .map((it) => (typeof it === "object" && !["nested", "sub", "tasks", "table", "image", "quote", "callout", "owner", "bold", "p"].some((k) => k in it)
+        ? String(it.text ?? Object.values(it)[0] ?? "") : it));
+  }
+  return s;
+}
+
+// while Claude writes the summary its text can't be edited: what is typed would be lost under the new version
+function lockEditor(M) {
+  const doc = M.el.summary.querySelector(".doc");
+  if (!doc) return;
+  const on = ["draft", "refine"].includes(M.data.progress?.stage);
+  doc.inert = on;
+  doc.classList.toggle("locked", on);
 }
 
 function scheduleSave(M) {
@@ -1507,35 +1734,59 @@ function scheduleSave(M) {
   M.saveTimer = setTimeout(() => saveSummaryNow(M), 700);
 }
 async function saveSummaryNow(M) {
+  if (M.savingSummary) await M.savingSummary;
+  if (!M.saveTimer) return;
   clearTimeout(M.saveTimer);
   M.saveTimer = null;
   if (!M.summary) return;
-  try {
-    await api.patch(`/api/meetings/${M.id}`, { summary: M.summary });
-    M.serverSummary = JSON.stringify(M.summary);
-    if (M.el.saveState) M.el.saveState.textContent = "נשמר";
-  } catch (e) { toast(`השמירה נכשלה: ${e.message}`, 6000); }
+  const sent = JSON.stringify(M.summary);
+  M.savingSummary = (async () => {
+    try {
+      await api.patch(M.url, { summary: JSON.parse(sent) });
+      M.seq += 1;
+      M.serverSummary = sent;
+      if (M.el.saveState && !M.saveTimer) M.el.saveState.textContent = "נשמר";
+      M.summaryFailed = false;
+      if (M.data.docx_path && !M.data.docx_stale && M.here()) reloadSoon(M);
+    } catch (e) {
+      if (M.el.saveState) M.el.saveState.textContent = "לא נשמר";
+      if (!M.summaryFailed) toast(`השמירה נכשלה, מנסה שוב: ${e.message}`, 6000);
+      M.summaryFailed = true;
+      if (M.here()) M.saveTimer = M.saveTimer || setTimeout(() => saveSummaryNow(M), 3000);
+    }
+  })();
+  await M.savingSummary;
+  M.savingSummary = null;
 }
+// the Word file is now behind the summary: let the page say so
+const reloadSoon = debounce((M) => { if (M.here()) refresh(M).catch(() => {}); }, 300);
 
 function renderSummaryHead(M) {
   if (!M.el.summaryHead) return;
-  M.el.saveState = h("span", { class: "save-state" }, M.summary ? "נשמר" : "");
+  const was = M.el.saveState?.textContent;
+  M.el.saveState = h("span", { class: "save-state", "aria-live": "polite" }, M.summary ? (M.saveTimer ? was : "נשמר") : "");
+  const busy = !!M.data.progress;
   const switchStyle = async (v) => {
+    if (M.data.progress) return toast("Claude עוד עובד. אפשר להחליף סגנון כשיסיים.");
     const label = STYLES.find((x) => x[0] === v)[1];
     if (!(await modal({
       title: `לכתוב את הסיכום מחדש בסגנון ${label}?`, confirm: "כן, כתוב מחדש",
-      body: h("p", { style: "margin:0" }, "Claude יכתוב טיוטה חדשה מאפס בסגנון הזה. העריכות שעשית בטיוטה הנוכחית לא יישמרו."),
+      body: h("div", {}, h("p", { style: "margin-top:0" }, STYLE_HINTS[v]),
+        h("p", { style: "margin-bottom:0" }, "Claude יכתוב טיוטה חדשה מאפס בסגנון הזה. לגרסה הנוכחית אפשר לחזור ב\"בטל שינוי אחרון\".")),
     }))) return;
-    M.data.details.summary_style = v;
+    editDetails(M, { summary_style: v });
     await flushSaves(M);
-    const r = await act(() => api.post(`/api/meetings/${M.id}/draft`));
-    if (r) { M.data.progress = { stage: "draft", message: "Claude כותב טיוטה" }; renderBanners(M); renderSummaryHead(M); }
+    start(M, "draft", {}, "draft", "Claude כותב טיוטה");
   };
   fill(M.el.summaryHead, icon("file"), h("h2", {}, "הסיכום"), M.el.saveState, h("span", { class: "spacer" }),
     M.summary && M.data.status !== "approved" ? stylePicker(M, switchStyle) : null,
-    M.data.has_prev ? h("button", {
-      class: "btn ghost sm", title: "חזרה לגרסה שלפני השינוי האחרון של Claude",
-      onclick: async () => { const r = await act(() => api.post(`/api/meetings/${M.id}/undo`)); if (r) { const d = await api.get(`/api/meetings/${M.id}`); M.data = d; setSummaryFromServer(M, d.summary); } },
+    M.data.has_prev && M.summary ? h("button", {
+      class: "btn ghost sm", disabled: busy, title: "חזרה לגרסה שלפני השינוי האחרון של Claude",
+      onclick: async () => {
+        await flushSaves(M);
+        const r = await act(() => api.post(`${M.url}/undo`), "חזרנו לגרסה הקודמת");
+        if (r) { delete M.edits.details.summary_style; reload(M); }
+      },
     }, icon("undo"), "בטל שינוי אחרון") : null);
 }
 
@@ -1556,6 +1807,19 @@ function tool(ic, title, fn) {
   return h("button", { class: "btn ghost icon", title, "aria-label": title, onmousedown: (e) => e.preventDefault(), onclick: fn }, icon(ic));
 }
 
+const TONES = [["key", "חשוב"], ["decision", "הוחלט"], ["question", "פתוח"], ["warning", "שימו לב"]];
+
+// The tasks table of the closing section: every row editable, so a task can be fixed here and not only by asking Claude.
+function tasksEditor(M, it, rerender, removeTable) {
+  const row = (r, ri) => h("tr", {},
+    ...[0, 1, 2].map((c) => h("td", {}, editable(r[c], (v) => { r[c] = v; scheduleSave(M); }, { ph: ["משימה", "באחריות", "מועד"][c] }))),
+    h("td", { class: "row-tools" }, tool("trash", "מחק משימה", () => { it.tasks.splice(ri, 1); if (!it.tasks.length) removeTable(); else rerender(); })));
+  return h("div", { class: "tasks-edit" },
+    h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "משימה"), h("th", {}, "באחריות"), h("th", {}, "מועד"), h("th", {}))),
+      h("tbody", {}, it.tasks.map(row))),
+    h("button", { class: "btn ghost sm", onclick: () => { it.tasks.push(["", "", ""]); rerender(); } }, icon("plus"), "משימה"));
+}
+
 function renderSummary(M) {
   const s = M.summary;
   M.el.summaryHead = h("div", { class: "card-head" });
@@ -1566,11 +1830,13 @@ function renderSummary(M) {
     renderSummaryHead(M);
     return;
   }
-  const rerender = (focus) => { renderSummary(M); scheduleSave(M); if (focus) requestAnimationFrame(() => { const el = M.el.summary.querySelector(focus); if (el) { el.focus(); placeCaretEnd(el); } }); };
+  const rerender = (focus) => { renderSummary(M); lockEditor(M); scheduleSave(M); if (focus) requestAnimationFrame(() => { const el = M.el.summary.querySelector(focus); if (el) { el.focus(); placeCaretEnd(el); } }); };
   const meta = h("table", { class: "meta" }, h("tbody", {}, (s.meta || []).map((row, i) => h("tr", {},
     h("td", {}, editable(row[0], (v) => { s.meta[i][0] = v; scheduleSave(M); })),
     h("td", {}, editable(row[1], (v) => { s.meta[i][1] = v; scheduleSave(M); }))))));
 
+  const style = styleOf(M);
+  const natural = style === "natural", brief = style === "brief";
   const sections = (s.sections || []).map((sec, si) => {
     const items = h("ul", { class: "bullets" });
     sec.items.forEach((it, ii) => {
@@ -1580,16 +1846,44 @@ function renderSummary(M) {
       const backspace = () => { sec.items.splice(ii, 1); rerender(ii > 0 ? `[data-b="${si}-${ii - 1}"]` : null); };
       if (it && it.nested) {
         it.nested.forEach((n, ni) => {
-          const txt = editable(n, (v) => { it.nested[ni] = v; scheduleSave(M); }, {
+          const bare = n && typeof n === "object" ? String(n.text ?? n.bold ?? "") : n;
+          const txt = editable(bare, (v) => { if (n && typeof n === "object") n["text" in n ? "text" : "bold"] = v; else it.nested[ni] = v; scheduleSave(M); }, {
             cls: "txt", ph: "תת-בולט",
             onEnter: () => { it.nested.splice(ni + 1, 0, ""); rerender(`[data-n="${si}-${ii}-${ni + 1}"]`); },
             onEmptyBackspace: () => { it.nested.splice(ni, 1); if (!it.nested.length) sec.items.splice(ii, 1); rerender(); },
           });
           txt.dataset.n = `${si}-${ii}-${ni}`;
-          items.append(h("li", { class: "bl sub" }, txt, h("span", { class: "tools" },
-            tool("indent", "בטל הזחה", () => { it.nested.splice(ni, 1); sec.items.splice(ii + 1, 0, n); if (!it.nested.length) sec.items.splice(ii, 1); rerender(); }),
+          const own = n && typeof n === "object" && "owner" in n
+            ? editable(n.owner, (v) => { n.owner = v; scheduleSave(M); }, { cls: "owner" }) : null;
+          items.append(h("li", { class: "bl sub" }, own ? h("span", { class: "txt" }, own, " ", txt) : txt, h("span", { class: "tools" },
+            tool("indent", "בטל הזחה", () => { n = it.nested[ni]; it.nested.splice(ni, 1); sec.items.splice(ii + 1, 0, n); if (!it.nested.length) sec.items.splice(ii, 1); rerender(); }),
             tool("trash", "מחק", () => { it.nested.splice(ni, 1); if (!it.nested.length) sec.items.splice(ii, 1); rerender(); }))));
         });
+        return;
+      }
+      if (it && typeof it === "object" && "sub" in it) {
+        const t = editable(it.sub, (v) => { it.sub = v; scheduleSave(M); }, { cls: "txt-inner", ph: "כותרת משנה" });
+        items.append(h("li", { class: "bl subhead" }, h("span", { class: "txt" }, t), h("span", { class: "tools" },
+          tool("up", "הזז למעלה", () => move(-1)), tool("down", "הזז למטה", () => move(1)), tool("trash", "מחק", remove))));
+        return;
+      }
+      if (it && it.tasks) {
+        items.append(h("li", { class: "bl special-block" }, tasksEditor(M, it, () => rerender(), remove)));
+        return;
+      }
+      if (it && typeof it === "object" && "quote" in it) {
+        items.append(h("li", { class: "bl quote" }, h("span", { class: "txt" },
+          editable(it.quote, (v) => { it.quote = v; scheduleSave(M); }, { tag: "div", ph: "ציטוט" }),
+          editable(it.who, (v) => { it.who = v; scheduleSave(M); }, { tag: "div", cls: "who", ph: "מי אמר" })),
+        h("span", { class: "tools" }, tool("up", "הזז למעלה", () => move(-1)), tool("down", "הזז למטה", () => move(1)), tool("trash", "מחק", remove))));
+        return;
+      }
+      if (it && typeof it === "object" && "callout" in it) {
+        const tone = h("select", { class: "tone", "aria-label": "סוג ההדגשה", onchange: (e) => { it.tone = e.target.value; rerender(); } },
+          TONES.map(([v, l]) => h("option", { value: v, selected: (it.tone || "key") === v }, l)));
+        items.append(h("li", { class: `bl callout tone-${it.tone || "key"}` }, tone,
+          h("span", { class: "txt" }, editable(it.callout, (v) => { it.callout = v; scheduleSave(M); }, { ph: "הדבר שכדאי לזכור" })),
+          h("span", { class: "tools" }, tool("up", "הזז למעלה", () => move(-1)), tool("down", "הזז למטה", () => move(1)), tool("trash", "מחק", remove))));
         return;
       }
       if (it && (it.table || it.image)) {
@@ -1599,21 +1893,26 @@ function renderSummary(M) {
       }
       const isOwner = it && typeof it === "object" && "owner" in it;
       const isBold = it && typeof it === "object" && "bold" in it;
-      const text = typeof it === "string" ? it : isOwner ? it.text : it.bold;
-      const setText = (v) => { if (typeof it === "string") sec.items[ii] = v; else if (isOwner) it.text = v; else it.bold = v; scheduleSave(M); };
-      const txt = editable(text, setText, { cls: "txt-inner", ph: "בולט", onEnter: addAfter, onEmptyBackspace: backspace });
+      const isPara = it && typeof it === "object" && "p" in it;
+      const key = isOwner ? "text" : isPara ? "p" : "bold";
+      const now = () => (typeof sec.items[ii] === "string" ? sec.items[ii] : it[key]) || "";  // what is written there now
+      const setText = (v) => { if (typeof it === "string") sec.items[ii] = v; else it[key] = v; scheduleSave(M); };
+      const txt = editable(now(), setText, { cls: "txt-inner", ph: isPara ? "פסקה" : "בולט", onEnter: addAfter, onEmptyBackspace: backspace });
       txt.dataset.b = `${si}-${ii}`;
       const line = h("span", { class: "txt" },
-        isOwner ? editable(it.owner, (v) => { it.owner = v; scheduleSave(M); }, { cls: "owner" }) : null,
+        isOwner ? editable(it.owner, (v) => { it.owner = v; scheduleSave(M); }, { cls: "owner", ph: "תווית" }) : null,
         isOwner ? " " : null, txt);
-      items.append(h("li", { class: `bl ${isBold ? "boldline" : ""}` }, line, h("span", { class: "tools" },
-        tool("owner", isOwner ? "הסר אחריות" : "סמן אחריות (באחריותנו / באחריות...)", () => {
-          sec.items[ii] = isOwner ? it.text : { owner: "באחריותנו", text: text }; rerender();
+      const last = si === s.sections.length - 1;
+      const label = brief ? (last ? "Surpass -" : "נושא:") : "באחריותנו";
+      items.append(h("li", { class: `bl ${isBold ? "boldline" : ""} ${isPara ? "para" : ""}` }, line, h("span", { class: "tools" },
+        tool("owner", isOwner ? (brief ? "הסר את התווית" : "הסר אחריות") : brief ? "הוסף תווית מודגשת בתחילת השורה" : "סמן אחריות (באחריותנו / באחריות...)", () => {
+          sec.items[ii] = isOwner ? now() : { owner: label, text: now() }; rerender();
         }),
-        tool("bold", isBold ? "בטל הדגשה" : "הדגש את כל השורה", () => { sec.items[ii] = isBold ? it.bold : { bold: text }; rerender(); }),
-        tool("indent", "הזח (תת-בולט)", () => {
+        brief || isPara ? tool("file", isPara ? "הפוך לבולט" : "הפוך לפסקה בלי בולט", () => { sec.items[ii] = isPara ? now() : { p: now() }; rerender(); }) : null,
+        tool("bold", isBold ? "בטל הדגשה" : "הדגש את כל השורה", () => { sec.items[ii] = isBold ? now() : { bold: now() }; rerender(); }),
+        brief ? null : tool("indent", "הזח (תת-בולט)", () => {
           const prevIt = sec.items[ii - 1];
-          if (prevIt && prevIt.nested) { prevIt.nested.push(text); sec.items.splice(ii, 1); } else sec.items[ii] = { nested: [text] };
+          if (prevIt && prevIt.nested) { prevIt.nested.push(now()); sec.items.splice(ii, 1); } else sec.items[ii] = { nested: [now()] };
           rerender();
         }),
         tool("up", "הזז למעלה", () => move(-1)),
@@ -1621,10 +1920,13 @@ function renderSummary(M) {
         tool("trash", "מחק", remove))));
     });
     const moveSec = (dir) => { const j = si + dir; if (j < 0 || j >= s.sections.length) return; [s.sections[si], s.sections[j]] = [s.sections[j], s.sections[si]]; rerender(); };
-    return h("div", { class: "sec", "data-s": si },
+    const kindLabel = { tldr: "בקצרה", part: "חלק בשיחה", highlights: "הדברים החשובים" }[sec.kind];
+    return h("div", { class: `sec ${sec.kind ? `kind-${sec.kind}` : ""}`, "data-s": si },
       h("div", { class: "sec-head" },
-        h("span", { class: "sec-num num" }, `${si + 1}.`),
+        natural || brief ? null : h("span", { class: "sec-num num" }, `${si + 1}.`),
         editable(sec.title, (v) => { sec.title = v; scheduleSave(M); }, { cls: "sec-title", ph: "כותרת הסעיף" }),
+        sec.kind === "part" ? editable(sec.time, (v) => { sec.time = v; scheduleSave(M); }, { cls: "sec-time ltr", ph: "00:00-05:00" }) : null,
+        kindLabel && sec.kind !== "part" ? h("span", { class: "pill" }, kindLabel) : null,
         h("span", { class: "tools" },
           tool("up", "הזז סעיף למעלה", () => moveSec(-1)),
           tool("down", "הזז סעיף למטה", () => moveSec(1)),
@@ -1635,14 +1937,14 @@ function renderSummary(M) {
       h("button", { class: "btn ghost sm add-line", onclick: () => { sec.items.push(""); rerender(`[data-b="${si}-${sec.items.length - 1}"]`); } }, icon("plus"), "בולט"));
   });
 
-  fill(M.el.summary, M.el.summaryHead, h("div", { class: "doc" },
-    h("div", { class: "doc-title" }, "סיכום פגישה"),
+  fill(M.el.summary, M.el.summaryHead, h("div", { class: `doc ${natural || brief ? style : ""}` },
+    h("div", { class: "doc-title" }, { technical: "סיכום פגישה טכני", natural: "סיכום שיחה" }[style] || "סיכום פגישה"),
     editable(s.subtitle, (v) => { s.subtitle = v; scheduleSave(M); }, { tag: "div", cls: "doc-sub", ph: "שם הפגישה | לקוח" }),
     meta, ...sections,
     h("button", {
       class: "btn sm", style: "margin-top:24px",
       onclick: () => { const at = Math.max(0, s.sections.length - 1); s.sections.splice(at, 0, { title: "", items: [""] }); rerender(`[data-s="${at}"] .sec-title`); },
-    }, icon("plus"), "סעיף חדש (לפני \"המשך עבודה\")")));
+    }, icon("plus"), "סעיף חדש (לפני הסעיף האחרון)")));
   renderSummaryHead(M);
 }
 
@@ -1655,102 +1957,170 @@ function placeCaretEnd(el) {
   sel.addRange(r);
 }
 
-/* ----- finish: export, approve, cleanup, email ----- */
+/* ----- approval: the Word, the PDF and the sources ----- */
 function renderFinish(M) {
   const d = M.data;
+  M.el.cleanup.classList.add("hidden");
   if (!M.summary) { M.el.finish.classList.add("hidden"); return; }
   M.el.finish.classList.remove("hidden");
   const busy = !!d.progress;
   const docx = d.docx_path;
-  const docRow = docx ? h("div", { class: "row small" }, icon("file"), h("span", { class: "ltr muted", style: "word-break:break-all" }, docx),
-    h("button", { class: "btn sm", onclick: () => openPath(docx) }, icon("open"), "פתח ב-Word"),
-    h("button", { class: "btn sm ghost", onclick: () => openPath(docx, true) }, icon("folder"), "הצג בתיקייה")) : null;
+  const pdf = d.pdf_path;
+  const docRow = docx ? h("div", { class: "stack", style: "gap:6px" },
+    h("div", { class: "row small" }, icon("file"), h("span", { class: "ltr muted", style: "word-break:break-all" }, pdf || docx)),
+    h("div", { class: "row" },
+      pdf ? h("button", { class: "btn sm", onclick: () => openPath(pdf) }, icon("open"), "פתח PDF") : null,
+      h("button", { class: "btn sm" + (pdf ? " ghost" : ""), onclick: () => openPath(docx) }, icon("open"), "פתח ב-Word"),
+      h("button", { class: "btn sm ghost", onclick: () => (d.out_dir ? openPath(d.out_dir) : openPath(pdf || docx, true)) }, icon("folder"), "תיקיית הפגישה"),
+      h("button", {
+        class: "btn sm ghost", title: d.out_dir || docx,
+        onclick: () => navigator.clipboard.writeText(d.out_dir || docx).then(() => toast("הנתיב הועתק"), () => toast("לא הצלחתי להעתיק")),
+      }, "העתק נתיב")),
+    pdf ? h("p", { class: "muted small", style: "margin:0" }, "לאור וללקוח שולחים את ה-PDF. הוא נוצר מחדש בכל עדכון של קובץ ה-Word.") : null,
+    d.pdf_error ? h("div", { class: "banner warn" }, icon("alert"), h("div", {}, h("b", {}, "ה-PDF לא נוצר"), h("p", {}, d.pdf_error))) : null,
+    d.docx_edited ? h("div", { class: "banner info" }, icon("alert"), h("div", {}, h("b", {}, "קובץ ה-Word תוקן ידנית אחרי שהכלי בנה אותו"),
+      h("p", {}, "בעדכון הבא הגרסה הידנית תישמר בתיקייה \"גרסאות קודמות\". כדי שהתיקונים ייכנסו גם לסיכום כאן, אפשר לצרף את הקובץ בתיבה \"תיקונים עם Claude\"."))) : null) : null;
 
   const exportBtn = h("button", {
-    class: "btn", disabled: busy, onclick: async () => {
+    class: "btn", disabled: busy, onclick: async (e) => {
+      e.currentTarget.disabled = true;
       await flushSaves(M);
-      const r = await act(() => api.post(`/api/meetings/${M.id}/export`));
-      if (r) { toast("המסמך נשמר"); M.data.docx_path = r.path; renderFinish(M); }
+      updateMeeting(M, { ...M.data, progress: { stage: "export", pct: null, message: "בונה את קובצי ה-Word וה-PDF" } });
+      await act(() => api.post(`${M.url}/export`), "המסמך נשמר");
+      reload(M);
     },
-  }, icon("fileDown"), docx ? "עדכן את קובץ ה-Word" : "ייצא ל-Word");
+  }, icon("fileDown"), docx ? "עדכן את ה-Word וה-PDF" : "ייצא ל-Word ול-PDF");
 
   const body = [];
   if (d.status !== "approved") {
     // same rule as the export: the folder, else the client's folder (an internal meeting can go to "כללי")
     const noPlace = !d.details.folder && !d.details.client && d.details.meeting_type !== "internal";
-    const why = busy ? "אפשר לאשר כש-Claude יסיים את מה שהוא עושה עכשיו." : noPlace ? "כדי לאשר צריך לבחור לקוח בפרטי הפגישה (למעלה), כדי לדעת לאיזו תיקייה לשמור." : "";
+    const why = busy ? "אפשר לאשר כשהפעולה שרצה עכשיו תסתיים." : noPlace ? "כדי לאשר צריך לבחור לקוח או תיקייה בפרטי הפגישה (למעלה), כדי לדעת לאיזו תיקייה לשמור." : "";
     body.push(
-      h("p", { class: "muted", style: "margin:0" }, "כשהסיכום מוכן: מאשרים, והכלי שומר את ה-Word בתיקיית הלקוח, לומד מהתיקונים שלך לפעם הבאה, ומוחק את כל ההקלטות, צילומי המסך והשמע המפוענח."),
+      h("p", { class: "muted", style: "margin:0" }, "כשהסיכום מוכן, מאשרים. הכלי שומר בתיקייה של הפגישה את ה-Word וה-PDF, ולידם בתיקייה \"מקורות\" תיעוד מלא של כל מה שנאמר והתמלול. שום דבר לא נמחק, וגם אחרי האישור אפשר לתקן."),
       docRow,
-      h("div", { class: "row" }, exportBtn,
+      h("div", { class: "row" },
         h("button", {
-          class: "btn primary", disabled: !!why, title: why,
-          onclick: async () => {
-            const media = d.media || [];
-            const total = media.reduce((a, f) => a + f.size, 0);
-            if (media.length && !(await modal({
-              title: "לאשר ולמחוק את ההקלטות?", confirm: `אשר ומחק ${fmtSize(total)}`, danger: true,
-              body: h("div", {},
-                h("p", { style: "margin-top:0" }, "הסיכום יישמר כ-Word בתיקייה של הפגישה, וכל ההקלטות וכל מה שנוצר מהן יימחקו לצמיתות (לא לסל המיחזור):"),
-                h("ul", { class: "small" }, media.map((f) => h("li", {}, `${f.label} (${fmtSize(f.size)})`))),
-                h("p", { class: "muted small", style: "margin-bottom:0" }, "התמלול, ההערות והסיכום נשארים.")),
-            }))) return;
+          class: "btn primary", disabled: !!why, title: why || null,
+          onclick: async (e) => {
+            e.currentTarget.disabled = true;
             await flushSaves(M);
-            act(() => api.post(`/api/meetings/${M.id}/approve`));
+            start(M, "approve", {}, "approve", "בונה את קובצי ה-Word וה-PDF");
           },
-        }, icon("check"), "אשר וסיים")),
+        }, icon("check"), "אשר את הסיכום"), exportBtn),
       why ? h("p", { class: "muted small", style: "margin:0" }, why) : null);
   } else {
     if (d.docx_stale) exportBtn.classList.add("primary");
-    body.push(h("div", { class: "row" }, h("span", { class: "pill ok" }, icon("check"), "אושר"), h("span", { class: "muted small" }, (d.approved_at || "").replace("T", " "))), docRow,
+    body.push(
+      h("div", { class: "row" }, h("span", { class: "pill ok" }, icon("check"), "אושר"), h("span", { class: "muted small num" }, (d.approved_at || "").replace(/^(\d+)-(\d+)-(\d+)T(\d+:\d+).*$/, "$3.$2.$1, $4"))),
+      docRow,
       d.docx_stale ? h("div", { class: "banner warn" }, icon("alert"), h("div", {},
-        h("b", {}, "הסיכום השתנה אחרי שקובץ ה-Word נוצר"), h("p", {}, "לחץ \"עדכן את קובץ ה-Word\" לפני שליחה."))) : null,
-      h("div", { class: "row" }, exportBtn));
+        h("b", {}, "הסיכום השתנה אחרי שקובץ ה-Word נוצר"), h("p", {}, "לחיצה על \"עדכן את ה-Word וה-PDF\" מעדכנת אותו לפני שליחה."))) : null,
+      h("div", { class: "row" }, exportBtn,
+        h("button", {
+          class: "btn ghost", disabled: busy, title: "מחזיר את הסיכום לעריכה. הקבצים שנשמרו נשארים עד האישור הבא",
+          onclick: async () => { const r = await act(() => api.post(`${M.url}/reopen`), "הסיכום חזר לעריכה"); if (r) reload(M); },
+        }, icon("undo"), "חזור לעריכה")),
+      recordBox(M));
     if ((d.new_lessons || []).length) {
       body.push(h("div", { class: "lessons-new" }, h("b", {}, "מה למדתי מהתיקונים שלך:"),
         h("ul", {}, d.new_lessons.map((l) => h("li", {}, l))), h("a", { href: "#/lessons", class: "small" }, "כל הלקחים")));
     }
-    body.push(cleanupBox(M));
     body.push(emailBox(M));
+    renderCleanup(M);
   }
-  fill(M.el.finish, h("div", { class: "card-head" }, icon("check"), h("h2", {}, d.status === "approved" ? "סיום וניקוי" : "אישור")),
+  fill(M.el.finish, h("div", { class: "card-head" }, icon("check"), h("h2", {}, d.status === "approved" ? "הסיכום אושר" : "אישור")),
     h("div", { class: "card-body finish" }, ...body));
 }
 
-function cleanupBox(M) {
+/* ----- the sources: the full record of the conversation and the transcript ----- */
+function recordBox(M) {
+  const d = M.data;
+  const write = (rewrite) => async () => {
+    const r = await act(() => api.post(`${M.url}/record`, { rewrite }));
+    if (r) reload(M);
+  };
+  const files = h("div", { class: "row" },
+    d.record_path || d.record_pdf ? h("button", { class: "btn sm", onclick: () => openPath(d.record_pdf || d.record_path) }, icon("open"), "פתח את התיעוד המלא") : null,
+    d.transcript_path ? h("button", { class: "btn sm ghost", onclick: () => openPath(d.transcript_path) }, icon("open"), "פתח את התמלול המלא") : null);
+  const out = [h("h3", {}, "מקורות: כל מה שנאמר בשיחה")];
+  if (d.record_progress) {
+    out.push(h("div", { class: "banner info", "aria-live": "polite" }, icon("loader", "spin"), h("div", {},
+      h("b", {}, "התיעוד המלא נכתב ברקע"), h("p", {}, `${d.record_progress}. אפשר להמשיך לעבוד על הסיכום בינתיים, או לצאת מהדף.`))), files);
+  } else if (d.record_error) {
+    out.push(h("div", { class: "banner warn" }, icon("alert"), h("div", { style: "flex:1" }, h("b", {}, "התיעוד המלא לא נכתב"), h("p", {}, d.record_error)),
+      h("button", { class: "btn sm", onclick: write(false) }, icon("refresh"), "לנסות שוב")), files);
+  } else if (d.record_path) {
+    out.push(h("p", { class: "muted small", style: "margin:0" }, "מסמך פנימי עם כל מה שנאמר, לפי הסדר, ולידו התמלול. נשמרים בתיקייה \"מקורות\" של הפגישה גם אחרי שמוחקים את ההקלטות."), files,
+      h("div", { class: "row" }, h("button", {
+        class: "btn sm ghost", disabled: !!d.progress, onclick: async () => {
+          if (await modal({ title: "לכתוב את התיעוד המלא מחדש?", confirm: "כתוב מחדש", body: h("p", { style: "margin:0" }, "Claude יכתוב אותו מההתחלה, לפי התמלול וההערות. המסמך הקיים יוחלף.") })) write(true)();
+        },
+      }, icon("refresh"), "כתוב מחדש")));
+  } else {
+    out.push(h("p", { class: "muted small", style: "margin:0" }, "Claude יכול לכתוב מסמך פנימי עם כל מה שנאמר בשיחה, לפי הסדר, שיישמר ליד הסיכום."), files,
+      h("div", { class: "row" }, h("button", { class: "btn sm", onclick: write(false) }, icon("sparkles"), "כתוב תיעוד מלא")));
+  }
+  return h("div", { class: "stack", style: "gap:8px" }, ...out);
+}
+
+/* ----- deleting the recordings: after the approval, separate from it, and only if the user wants to ----- */
+function renderCleanup(M) {
   const d = M.data;
   const media = d.media || [];
-  const box = h("div", { class: "stack", style: "gap:8px" });
-  if (d.purged && !media.length) {
-    box.append(h("div", { class: "row" }, h("span", { class: "pill ok" }, icon("trash"), `נמחקו ${d.purged.files.length} קבצים, התפנו ${fmtSize(d.purged.freed)}`)));
+  const card = M.el.cleanup;
+  if (!media.length && !d.purged) { card.classList.add("hidden"); return; }
+  card.classList.remove("hidden");
+  const total = media.reduce((a, f) => a + f.size, 0);
+  const head = h("div", { class: "card-head" }, icon("trash"), h("h2", {}, "מחיקת קבצים"), media.length ? h("span", { class: "muted small" }, "לא חובה") : null);
+  const purgedLine = d.purged && d.purged.files.length ? h("div", { class: "row" },
+    h("span", { class: "pill ok" }, icon("trash"), `נמחקו ${d.purged.files.length} קבצים, התפנו ${fmtSize(d.purged.freed)}`)) : null;
+  if (!media.length) return fill(card, head, h("div", { class: "card-body finish" }, purgedLine,
+    h("p", { class: "muted small", style: "margin:0" }, "התמלול, ההערות, הסיכום והמקורות נשארו.")));
+  if (d.cleanup_skipped) {
+    return fill(card, head, h("div", { class: "card-body finish" }, purgedLine,
+      h("div", { class: "row" }, h("span", { class: "muted", style: "flex:1" }, `ההקלטות והתמונות נשמרות (${fmtSize(total)}).`),
+        h("button", { class: "btn sm", onclick: async () => { if (await act(() => api.post(`${M.url}/cleanup-skip`, { skip: false }))) reload(M); } }, "בכל זאת למחוק..."))));
   }
-  if (media.length) {
-    const checks = media.map((f) => h("input", { type: "checkbox", checked: true, "aria-label": f.label }));
-    const total = () => media.reduce((a, f, i) => a + (checks[i].checked ? f.size : 0), 0);
-    const btn = h("button", { class: "btn danger" }, icon("trash"), `מחק קבצים מסומנים (${fmtSize(total())})`);
-    checks.forEach((c) => c.addEventListener("change", () => { btn.lastChild.textContent = `מחק קבצים מסומנים (${fmtSize(total())})`; }));
-    btn.onclick = async () => {
-      const paths = media.filter((_, i) => checks[i].checked).map((f) => f.path);
-      if (!paths.length) return;
-      const ok = await modal({
-        title: "למחוק את הקבצים לצמיתות?", confirm: `מחק ${fmtSize(total())}`, danger: true,
-        body: h("div", {}, h("p", { style: "margin-top:0" }, "הקבצים יימחקו לגמרי (לא לסל המיחזור). התמלול, ההערות והסיכום נשארים."),
-          h("ul", { class: "small" }, media.filter((_, i) => checks[i].checked).map((f) => h("li", {}, `${f.label} (${fmtSize(f.size)})`)))),
-      });
-      if (!ok) return;
-      const r = await act(() => api.post(`/api/meetings/${M.id}/purge`, { paths }));
-      if (r) { toast(`נמחקו ${r.deleted.length} קבצים, התפנו ${fmtSize(r.freed)}`); M.data = await api.get(`/api/meetings/${M.id}`); renderFinish(M); renderMedia(M); renderHead(M); }
-    };
-    box.append(h("h3", {}, "קבצים שנשארו מהפגישה"),
-      h("p", { class: "muted small", style: "margin:0" }, "באישור נמחקות כל ההקלטות. אלה קבצים שלא נמחקו (למשל כי היו פתוחים):"),
-      h("table", { class: "files" }, h("tbody", {}, media.map((f, i) => h("tr", {},
-        h("td", { style: "width:28px" }, checks[i]),
-        h("td", {}, h("div", {}, f.label), h("div", { class: "path ltr" }, f.path)),
-        h("td", { class: "num", style: "white-space:nowrap" }, fmtSize(f.size)),
-        h("td", {}, h("button", { class: "btn ghost icon", title: "הצג בתיקייה", "aria-label": "הצג בתיקייה", onclick: () => openPath(f.path, true) }, icon("folder"))))))),
-      h("div", { class: "row" }, btn));
-  }
-  return box;
+  M.unticked = M.unticked || new Set();  // survives redraws
+  const wait = d.record_progress ? "התיעוד המלא עוד נכתב ונעזר בקבצים האלה. אפשר למחוק כשיסתיים." : d.progress ? "אפשר למחוק כשהפעולה שרצה עכשיו תסתיים." : "";
+  const picked = () => media.filter((f) => !M.unticked.has(f.path));
+  const size = () => picked().reduce((a, f) => a + f.size, 0);
+  const btn = h("button", { class: "btn danger", disabled: !!wait, title: wait || null }, icon("trash"), h("span", {}, ""));
+  const label = () => { btn.lastChild.textContent = picked().length ? `מחק קבצים מסומנים (${fmtSize(size())})` : "מחק קבצים מסומנים"; btn.disabled = !!wait || !picked().length; };
+  const rows = media.map((f) => h("tr", {},
+    h("td", { style: "width:28px" }, h("input", {
+      type: "checkbox", checked: !M.unticked.has(f.path), "aria-label": f.label,
+      onchange: (e) => { if (e.target.checked) M.unticked.delete(f.path); else M.unticked.add(f.path); label(); },
+    })),
+    h("td", {}, h("div", {}, f.label), h("div", { class: "path ltr" }, f.path)),
+    h("td", { class: "num", style: "white-space:nowrap" }, fmtSize(f.size)),
+    h("td", {}, h("button", { class: "btn ghost icon", title: "הצג בתיקייה", "aria-label": "הצג בתיקייה", onclick: () => openPath(f.path, true) }, icon("folder")))));
+  label();
+  btn.onclick = async () => {
+    const files = picked();
+    if (!files.length) return;
+    const ok = await modal({
+      title: "למחוק את הקבצים לצמיתות?", confirm: `מחק ${fmtSize(size())}`, danger: true,
+      body: h("div", {}, h("p", { style: "margin-top:0" }, "הקבצים יימחקו לגמרי (לא לסל המיחזור). התמלול, ההערות, הסיכום והמקורות נשארים."),
+        d.docx_stale ? h("p", { class: "bad-text" }, "שים לב: הסיכום השתנה אחרי שקובץ ה-Word נוצר, והוא עוד לא עודכן.") : null,
+        !d.record_path && !d.record_pdf ? h("p", { class: "bad-text" }, "שים לב: עוד אין תיעוד מלא של הפגישה. אחרי המחיקה אפשר לכתוב אותו רק מהתמלול, בלי התמונות.") : null,
+        h("ul", { class: "small" }, files.map((f) => h("li", {}, `${f.label} (${fmtSize(f.size)})`)))),
+    });
+    if (!ok) return;
+    const r = await act(() => api.post(`${M.url}/purge`, { paths: files.map((f) => f.path) }));
+    if (!r) return;
+    const left = files.length - r.deleted.length;
+    toast(`נמחקו ${r.deleted.length} קבצים, התפנו ${fmtSize(r.freed) || "0"}${left ? `. ${left} לא נמחקו, כנראה כי הם פתוחים` : ""}`, left ? 7000 : 3200);
+    reload(M);
+  };
+  fill(card, head, h("div", { class: "card-body finish" },
+    h("p", { class: "muted", style: "margin:0" }, "הסיכום אושר ושמור. כשכל התיקונים נגמרו אפשר למחוק את ההקלטות, צילומי המסך והשמע המפוענח כדי לפנות מקום. אפשר גם להשאיר, או לחזור לזה בפעם אחרת."),
+    purgedLine,
+    h("table", { class: "files" }, h("tbody", {}, rows)),
+    h("div", { class: "row" }, btn,
+      h("button", { class: "btn ghost", onclick: async () => { if (await act(() => api.post(`${M.url}/cleanup-skip`, { skip: true }), "הקבצים נשארים")) reload(M); } }, "השאר את הקבצים")),
+    wait ? h("p", { class: "muted small", style: "margin:0" }, wait) : null));
 }
 
 function emailBox(M) {
@@ -1759,27 +2129,28 @@ function emailBox(M) {
   const busy = d.progress?.stage === "email";
   return h("div", { class: "stack", style: "gap:8px" },
     h("h3", {}, `טיוטה ל${s.reviewer_name || "אור"} לבדיקה`),
-    d.email_body ? h("div", { class: "msg claude", style: "max-width:100%;justify-self:stretch" }, h("span", { class: "who" }, "נוצרה טיוטה ב-Outlook (לא נשלחה). צריך לצרף את קובץ ה-Word ידנית."), d.email_body) : null,
+    d.email_body ? h("div", { class: "msg claude", style: "max-width:100%;justify-self:stretch" }, h("span", { class: "who" }, "נוצרה טיוטה ב-Outlook (לא נשלחה). צריך לצרף את ה-PDF ידנית."), d.email_body) : null,
     h("div", { class: "row" }, h("button", {
       class: "btn", disabled: !!d.progress, onclick: async () => {
         const ok = await modal({
           title: "ליצור טיוטה ב-Outlook?", confirm: "צור טיוטה",
-          body: h("p", { style: "margin:0" }, `Claude ייצור טיוטה (בלי לשלוח) אל ${s.reviewer_name || "אור"} (${s.reviewer_email || ""}), בסגנון שלך. את קובץ ה-Word מצרפים ידנית.`),
+          body: h("p", { style: "margin:0" }, `Claude ייצור טיוטה (בלי לשלוח) אל ${s.reviewer_name || "אור"} (${s.reviewer_email || ""}), בסגנון שלך. את ה-PDF מצרפים ידנית.`),
         });
-        if (ok) act(() => api.post(`/api/meetings/${M.id}/email`));
+        if (ok) start(M, "email", {}, "email", "Claude כותב טיוטה ב-Outlook");
       },
     }, busy ? icon("loader", "spin") : icon("mail"), d.email_body ? "צור טיוטה נוספת" : "צור טיוטה ב-Outlook")));
 }
 
 /* ================= STORAGE ================= */
-async function Storage() {
+async function Storage(here) {
   const draw = async () => {
     const s = await api.get("/api/storage");
+    if (!here()) return;
     const mediaTotal = s.meetings.reduce((a, m) => a + m.media.reduce((b, f) => b + f.size, 0), 0) + s.loose.reduce((a, r) => a + r.size, 0);
     fill($app, h("div", { class: "stack" },
       h("div", { class: "page-head" }, h("div", {},
         h("h1", {}, "איפה הקבצים נשמרים"),
-        h("p", { class: "lead", style: "margin:8px 0 0" }, "כל מה שהכלי יוצר או משתמש בו, עם הגודל והמיקום. קבצי מדיה (וידאו, שמע ותמונות) נמחקים אחרי שמאשרים סיכום, והסיכום, התמלול וההערות נשארים."))),
+        h("p", { class: "lead", style: "margin:8px 0 0" }, "כל מה שהכלי יוצר או משתמש בו, עם הגודל והמיקום. קבצי מדיה (וידאו, שמע ותמונות) אפשר למחוק אחרי שהסיכום אושר, בדף הפגישה או כאן. הסיכום, המקורות, התמלול וההערות נשארים תמיד."))),
       h("div", { class: "card" },
         h("div", { class: "card-head" }, icon("drive"), h("h2", {}, "תיקיות"), h("span", { class: "spacer" }),
           h("span", { class: "pill neutral num" }, `מדיה שאפשר למחוק: ${fmtSize(mediaTotal)}`)),
@@ -1814,7 +2185,7 @@ function storageRow(m, redraw) {
   const keptSize = m.kept.reduce((a, f) => a + f.size, 0);
   return h("tr", {},
     h("td", {}, h("a", { href: `#/m/${m.id}` }, m.subject || `פגישה ${m.date}`), h("div", { class: "row small" }, statusPill(m), h("span", { class: "muted num" }, m.date)),
-      h("div", { class: "path ltr" }, m.folder)),
+      h("div", { class: "path ltr" }, m.out_dir || m.folder)),
     ...["recording", "work"].map((kind) => {
       const files = m.media.filter((f) => f.kind === kind);
       const size = files.reduce((a, f) => a + f.size, 0);
@@ -1826,9 +2197,9 @@ function storageRow(m, redraw) {
     h("td", { class: "num" }, h("details", {}, h("summary", {}, fmtSize(keptSize)),
       h("ul", { class: "small", style: "margin:4px 0;padding-inline-start:16px" }, m.kept.map((f) => h("li", {}, `${f.label}: ${fmtSize(f.size)}`))))),
     h("td", {}, h("div", { class: "row", style: "justify-content:flex-end" },
-      h("button", { class: "btn ghost icon", title: "פתח את תיקיית הפגישה", "aria-label": "פתח את תיקיית הפגישה", onclick: () => openPath(m.folder) }, icon("folder")),
-      m.media.length ? h("button", {
-        class: "btn danger sm", onclick: async () => {
+      h("button", { class: "btn ghost icon", title: "פתח את תיקיית הפגישה", "aria-label": "פתח את תיקיית הפגישה", onclick: () => openPath(m.out_dir || m.folder) }, icon("folder")),
+      m.media.length && m.status !== "recording" ? h("button", {
+        class: "btn danger sm", disabled: !!m.progress || !!m.record, onclick: async () => {
           const warn = m.status !== "approved" ? h("p", { style: "color:var(--bad);margin-top:0" }, "הסיכום של הפגישה הזו עוד לא אושר. אחרי המחיקה אי אפשר לתמלל מחדש או לבדוק בהקלטה.") : null;
           if (!(await modal({
             title: "למחוק את קבצי המדיה?", danger: true, confirm: `מחק ${fmtSize(mediaSize)}`,
@@ -1841,11 +2212,16 @@ function storageRow(m, redraw) {
 }
 
 /* ================= LESSONS & SETTINGS ================= */
-async function Lessons() {
-  const [l, lt, st, gl, models] = await Promise.all([api.get("/api/lessons"), api.get("/api/lessons?style=technical"),
-    api.get("/api/state"), api.get("/api/glossary"), api.get("/api/models")]);
+async function Lessons(here) {
+  const [l, lb, lt, ln, st, gl, models] = await Promise.all([api.get("/api/lessons"), api.get("/api/lessons?style=brief"), api.get("/api/lessons?style=technical"),
+    api.get("/api/lessons?style=natural"), api.get("/api/state"), api.get("/api/glossary"), api.get("/api/models")]);
+  if (!here()) return;
+  const areaB = h("textarea", { class: "input", style: "min-height:160px", placeholder: "עוד אין לקחים לסיכומים תמציתיים." });
+  areaB.value = lb.text;
   const areaT = h("textarea", { class: "input", style: "min-height:200px", placeholder: "עוד אין לקחים לסיכומים טכניים." });
   areaT.value = lt.text;
+  const areaN = h("textarea", { class: "input", style: "min-height:160px", placeholder: "עוד אין לקחים לסיכומים טבעיים." });
+  areaN.value = ln.text;
   const glArea = h("textarea", { class: "input", style: "min-height:160px", placeholder: "Creatio = קריא אישו, קריאטיו" });
   glArea.value = gl.text;
   const area = h("textarea", { class: "input", style: "min-height:320px", placeholder: "עוד אין לקחים. הם נוספים כשמאשרים סיכום אחרי תיקונים." });
@@ -1863,7 +2239,13 @@ async function Lessons() {
     h("label", { class: "field" }, h("span", {}, "מודל התמלול"),
       h("select", { class: "input", "data-k": "whisper_model" }, models.map((m) =>
         h("option", { value: m.id, selected: m.id === s.whisper_model }, m.label + (m.cached ? "" : " (לא הורד עדיין)"))))),
-    
+        h("label", { class: "field" }, h("span", {}, "הסגנון שבו מתחיל סיכום של פגישה עם לקוח (אפשר להחליף בכל פגישה)"),
+      h("select", { class: "input", "data-k": "default_client_style" }, STYLES.filter(([v]) => ["formal", "brief"].includes(v)).map(([v, label]) =>
+        h("option", { value: v, selected: v === (s.default_client_style || "formal") }, label)))),
+    h("label", { class: "row", style: "align-items:flex-start;flex-wrap:nowrap" },
+      h("input", { type: "checkbox", "data-k": "auto_record", checked: s.auto_record !== false, style: "accent-color:var(--accent);width:16px;height:16px;margin-top:4px" }),
+      h("span", {}, h("b", {}, "לכתוב תיעוד מלא אחרי כל אישור"), h("br"),
+        h("span", { class: "muted small" }, "מסמך פנימי עם כל מה שנאמר, בתיקייה \"מקורות\" של הפגישה. בלי הסימון נשמר שם רק התמלול, ואפשר לבקש את התיעוד בדף הפגישה."))),
     h("div", { class: "row" }, h("button", {
       class: "btn primary", onclick: async () => {
         const vals = {};
@@ -1875,6 +2257,7 @@ async function Lessons() {
       },
     }, icon("check"), "שמור הגדרות")));
   const sc = await api.get("/api/shortcuts").catch(() => ({}));
+  if (!here()) return;
   const scRow = (kind, label, hint) => h("label", { class: "row", style: "align-items:flex-start;flex-wrap:nowrap" },
     h("input", {
       type: "checkbox", checked: !!sc[kind], style: "accent-color:var(--accent);width:16px;height:16px;margin-top:4px",
@@ -1889,12 +2272,22 @@ async function Lessons() {
       h("p", { class: "lead", style: "margin:8px 0 0" }, "כל פעם שמאשרים סיכום אחרי שתיקנת אותו, Claude משווה בין הטיוטה שלו לגרסה שלך ומוסיף כאן לקחים כלליים. הם נכנסים לכל טיוטה הבאה, לפני הכללים של הסקיל. אפשר לערוך ולמחוק בחופשיות."))),
     h("div", { class: "card" },
       h("div", { class: "card-head" }, icon("book"), h("h2", {}, "לקחים לסיכומים פורמליים (ללקוח)"), h("span", { class: "spacer" }), h("span", { class: "path ltr small muted" }, l.path)),
-      h("div", { class: "card-body stack", style: "gap:16px" }, area,
+      h("div", { class: "card-body stack", style: "gap:16px" },
+        h("p", { class: "muted small", style: "margin:0" }, "לקחים נשמרים לפי לקוח: קבוצה שבכותרת שלה כתוב [לקוח: X] נכנסת רק לסיכומים של X. קבוצה בלי התגית נכנסת לכל הלקוחות."),
+        area,
         h("div", { class: "row" }, h("button", { class: "btn primary", onclick: () => act(() => api.put("/api/lessons", { text: area.value, style: "formal" }), "הלקחים נשמרו") }, icon("check"), "שמור לקחים")))),
+    h("div", { class: "card" },
+      h("div", { class: "card-head" }, icon("book"), h("h2", {}, "לקחים לסיכומים תמציתיים (על פי אור)"), h("span", { class: "spacer" }), h("span", { class: "path ltr small muted" }, lb.path)),
+      h("div", { class: "card-body stack", style: "gap:16px" }, areaB,
+        h("div", { class: "row" }, h("button", { class: "btn primary", onclick: () => act(() => api.put("/api/lessons", { text: areaB.value, style: "brief" }), "הלקחים נשמרו") }, icon("check"), "שמור לקחים")))),
     h("div", { class: "card" },
       h("div", { class: "card-head" }, icon("book"), h("h2", {}, "לקחים לסיכומים טכניים (לצוות)"), h("span", { class: "spacer" }), h("span", { class: "path ltr small muted" }, lt.path)),
       h("div", { class: "card-body stack", style: "gap:16px" }, areaT,
         h("div", { class: "row" }, h("button", { class: "btn primary", onclick: () => act(() => api.put("/api/lessons", { text: areaT.value, style: "technical" }), "הלקחים נשמרו") }, icon("check"), "שמור לקחים")))),
+    h("div", { class: "card" },
+      h("div", { class: "card-head" }, icon("book"), h("h2", {}, "לקחים לסיכומים טבעיים (מהלך השיחה)"), h("span", { class: "spacer" }), h("span", { class: "path ltr small muted" }, ln.path)),
+      h("div", { class: "card-body stack", style: "gap:16px" }, areaN,
+        h("div", { class: "row" }, h("button", { class: "btn primary", onclick: () => act(() => api.put("/api/lessons", { text: areaN.value, style: "natural" }), "הלקחים נשמרו") }, icon("check"), "שמור לקחים")))),
     h("div", { class: "card" },
       h("div", { class: "card-head" }, icon("search"), h("h2", {}, "מילון מונחים לתמלול"), h("span", { class: "spacer" }), h("span", { class: "path ltr small muted" }, gl.path)),
       h("div", { class: "card-body stack", style: "gap:16px" },
@@ -1911,7 +2304,7 @@ async function Lessons() {
     window.__clients = st.clients;
     window.__settings = st.settings;
     recState = st.recorder;
-  } catch (e) { toast("השרת לא עונה. צריך להפעיל את start.bat", 10000); }
+  } catch (e) { toast(e instanceof TypeError ? "השרת לא עונה. צריך להפעיל את start.bat" : `השרת החזיר שגיאה: ${e.message}`, 10000); }
   renderRec();
   recLoop();
   route();

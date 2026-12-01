@@ -248,8 +248,10 @@ class Recorder:
             for ch in [self._mic, *self._loops.values()]:
                 ch.join(5)
             out = self.base.with_suffix(".wav")
-            _merge(self._mic.path, [ch.path for ch in self._loops.values()], out)
-            self._stop, self._mic, self._loops, self.meeting_id = None, None, {}, None
+            try:
+                _merge(self._mic.path, [ch.path for ch in self._loops.values()], out)
+            finally:  # also when the merge failed (disk full): the recording did stop, and the channels are on disk
+                self._stop, self._mic, self._loops, self.meeting_id = None, None, {}, None
             return out
 
     def final_path(self) -> Path | None:
@@ -340,6 +342,22 @@ def _merge(mic_path: Path, sys_paths: list[Path], out: Path) -> None:
         p.unlink(missing_ok=True)
 
 
+def rescue(final: Path) -> bool:
+    """A recording that was cut off (crash, shutdown) left its channels unmerged: merge them into its file.
+    Returns whether the file is there."""
+    if final.exists():
+        return True
+    base = final.with_suffix("")
+    mic, loops = base.with_suffix(".mic.wav"), sorted(final.parent.glob(base.name + ".sys*.wav"))
+    if not mic.exists() and not loops:
+        return False
+    try:
+        _merge(mic, loops, final)
+    except (OSError, ValueError, MemoryError) as e:
+        print("rescue of", final.name, "failed:", e)
+    return final.exists()
+
+
 def read_backup(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
     """Return (mic, system) as float32 at 16 kHz."""
     with wave.open(str(path), "rb") as w:
@@ -359,8 +377,11 @@ def list_backups() -> list[dict]:
             start = datetime.strptime(p.stem, "%Y-%m-%d_%H%M%S")
         except ValueError:
             continue
-        with wave.open(str(p), "rb") as w:
-            dur = w.getnframes() / w.getframerate()
+        try:
+            with wave.open(str(p), "rb") as w:
+                dur = w.getnframes() / w.getframerate()
+        except (OSError, EOFError, wave.Error, ZeroDivisionError):
+            dur = 0.0  # a damaged or half-written file must not take the whole list (and the home page) down
         out.append({"path": str(p), "name": p.name, "start": start.isoformat(timespec="seconds"),
                     "duration": dur, "size": p.stat().st_size})
     return out

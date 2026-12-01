@@ -4,7 +4,8 @@ a live recording made by the tool, Snipping Tool videos, or earlier backup audio
 live:   start_live -> audio + screenshots + transcription in chunks while recording -> stop_live
 files:  start_meeting / attach -> audio check -> video stills -> transcription
 then:   Claude reviews the transcript -> status "wrapup" (the user finishes notes and details)
-        -> request_draft (only when the user says so) -> draft -> edit -> approve -> cleanup
+        -> request_draft (only when the user says so) -> draft -> edit -> approve (Word, PDF and the sources)
+        -> cleanup, a step of its own that the user may skip
 Each step runs in a background thread and reports progress through jobs.set_progress."""
 from __future__ import annotations
 
@@ -21,7 +22,8 @@ import numpy as np
 
 from . import audio, claude_engine, export, frames, glossary, jobs, transcribe
 from .config import BACKUPS, CHECKS, RECORDINGS_DIR, clients, settings
-from .recorder import read_backup, recorder
+from .recorder import read_backup, recorder, rescue
+from .sources import run_sources
 
 _transcribe_lock = threading.Lock()  # one transcription at a time; it uses every CPU core
 _meeting_locks: dict[str, threading.Lock] = {}
@@ -29,16 +31,58 @@ _live_threads: dict[str, threading.Thread] = {}
 
 LIVE_CHUNK_SEC = 45      # transcribe the live recording every this often
 LIVE_MIN_CHUNK_SEC = 25  # whisper needs some context; shorter pieces wait for the next round
+LIVE_MAX_CHUNK_SEC = 120  # a backlog is taken in pieces, so no single live piece holds the transcription for long
 
 
 def _bg(fn, *args):
     threading.Thread(target=fn, args=args, daemon=True).start()
 
 
-def _fail(mid: str, e: Exception):
+def _fail(mid: str, e: Exception, action: str):
+    """The step failed: show why, and remember what to run when the user presses "try again"."""
     traceback.print_exc()
     jobs.clear_progress(mid)
-    jobs.update(mid, error=str(e))
+    jobs.update(mid, error=str(e), error_action=action)
+
+
+class Busy(RuntimeError):
+    pass
+
+
+BUSY = "יש פעולה שרצה עכשיו על הפגישה הזו. צריך לחכות שתסתיים."
+PROCESSING_STAGES = ("check", "frames", "transcribe", "review", "topics")
+
+
+def claim(mid: str, stage: str, message: str):
+    if not jobs.claim(mid, stage, message):
+        raise Busy(BUSY)
+
+
+def _rest_status(mid: str) -> str:
+    """What the meeting is when nothing is running on it."""
+    m = jobs.load(mid)
+    if any(s["status"] == "recording" for s in m["sources"]):
+        return "recording"
+    if m.get("approved_at"):
+        return "approved"
+    return "review" if jobs.read_json(mid, "summary.json") else "wrapup"
+
+
+def _settle(mid: str):
+    """Nothing is running any more: free the meeting, or start the draft if the user asked for it meanwhile."""
+    with jobs._lock:
+        if any(s["status"] == "pending" for s in jobs.load(mid)["sources"]):
+            jobs.update(mid, status="processing")  # recorded meanwhile: its own processing is already waiting
+            return
+        status = _rest_status(mid)
+        m = jobs.update(mid, status=status)
+        draft = bool(m.get("draft_requested")) and status in ("wrapup", "review")
+        if draft:
+            jobs.set_progress(mid, "draft", None, "Claude כותב טיוטה")
+        else:
+            jobs.clear_progress(mid)
+    if draft:
+        run_draft(mid)
 
 
 def _mlock(mid: str) -> threading.Lock:
@@ -65,8 +109,11 @@ def source_from_file(path: str) -> dict:
         kind = "video"
     else:
         start = datetime.strptime(p.stem, "%Y-%m-%d_%H%M%S")
-        with wave.open(str(p), "rb") as w:
-            duration = w.getnframes() / w.getframerate()
+        try:
+            with wave.open(str(p), "rb") as w:
+                duration = w.getnframes() / w.getframerate()
+        except (OSError, EOFError, wave.Error, ZeroDivisionError):
+            duration = 0.0  # damaged: the check of the recording will say so
         kind = "audio"
     return {"id": uuid.uuid4().hex[:8], "kind": kind, "path": str(p), "start": start.isoformat(timespec="seconds"),
             "duration": duration, "offset": 0.0, "status": "pending", "done_until": 0.0}
@@ -164,6 +211,8 @@ def attach(mid: str, path: str) -> dict:
     src = source_from_file(path)
     with jobs._lock:
         m = jobs.load(mid)
+        if m["progress"] and m["progress"]["stage"] not in PROCESSING_STAGES:
+            raise ValueError(BUSY)
         if any(s["path"] == src["path"] for s in m["sources"]):
             raise ValueError("ההקלטה כבר מצורפת לפגישה")
         start = datetime.fromisoformat(m["recorded_start"]) if m.get("recorded_start") else datetime.fromisoformat(src["start"])
@@ -173,6 +222,8 @@ def attach(mid: str, path: str) -> dict:
             start = datetime.fromisoformat(src["start"])
             m["recorded_start"] = start.isoformat(timespec="seconds")
         m["sources"] = _with_offsets(m["sources"] + [src], start)
+        if m["status"] != "recording":
+            m["status"] = "processing"
         jobs.save(m)
         if shift:
             _shift_timeline(mid, shift)
@@ -212,6 +263,8 @@ def start_live(mid: str | None = None, capture: dict | None = None) -> dict:
     if recorder.running:
         raise RuntimeError("כבר מקליטים פגישה. צריך לסיים אותה קודם.")
     now = datetime.now()
+    if mid and jobs.busy(mid) and jobs.load(mid)["progress"]["stage"] not in PROCESSING_STAGES:
+        raise RuntimeError("Claude עובד עכשיו על הפגישה הזו. אפשר להמשיך להקליט כשיסיים.")
     if mid is None:
         m = _new_meeting([], now, "recording")
         m = jobs.update(m["id"], recorded_start=now.isoformat(timespec="seconds"))
@@ -284,7 +337,10 @@ def _live_loop(mid: str, sid: str):
         if el >= next_chunk:
             next_chunk = el + LIVE_CHUNK_SEC
             try:
+                before = done
                 done = _live_chunk(mid, sid, offset, done)
+                if done - before > (LIVE_MAX_CHUNK_SEC - 10) * audio.SR:  # behind: take the next piece right away
+                    next_chunk = time.time() - t0
             except Exception:
                 traceback.print_exc()
         time.sleep(0.5)
@@ -292,15 +348,23 @@ def _live_loop(mid: str, sid: str):
 
 def _live_chunk(mid: str, sid: str, offset: float, done: int) -> int:
     mic, sysa = recorder.read_live(done)
-    usable = len(mic) - 2 * audio.SR  # leave the last seconds, the speaker may be mid-word
+    # leave the last seconds (the speaker may be mid-word), and take at most a couple of minutes at a time:
+    # after a wait, one piece of everything recorded so far could hold the transcription for half an hour
+    usable = min(len(mic) - 2 * audio.SR, LIVE_MAX_CHUNK_SEC * audio.SR)
     if usable < LIVE_MIN_CHUNK_SEC * audio.SR:
         return done
     mix = np.clip(mic + sysa, -1, 1)
     cut = _quiet_cut(mix, usable)
-    with _transcribe_lock:
+    # another meeting is being transcribed: skip this round instead of queueing behind it
+    # (a queued piece would also run after the recording stopped, next to the final pass)
+    if not _transcribe_lock.acquire(blocking=False):
+        return done
+    try:
         if not recorder.running:  # stopped meanwhile; the final pass will take it from here
             return done
         segs = transcribe.transcribe(mix[:cut], _hotwords(jobs.load(mid)))
+    finally:
+        _transcribe_lock.release()
     base = offset + done / audio.SR
     for s in segs:
         s["start"], s["end"] = round(s["start"] + base, 2), round(s["end"] + base, 2)
@@ -323,21 +387,38 @@ def _quiet_cut(x: np.ndarray, upto: int) -> int:
     return a + int(energy.argmin()) * win + win // 2
 
 
+def _stamp_style(m: dict):
+    """Summaries written before each one carried its own style: write it into them, so a later change of the meeting's
+    style (or of the default) does not change what they are, and undo brings the right one back."""
+    for name in ("summary.json", "summary_prev.json"):
+        s = jobs.read_json(m["id"], name)
+        if isinstance(s, dict) and s and not s.get("style"):
+            try:
+                jobs.write_json(m["id"], name, {**s, "style": export.style_of(m["details"])})
+            except OSError:
+                pass
+
+
 def recover_interrupted():
     """At startup: a meeting that was recording or being processed when the server stopped picks up where it was
     (what was already transcribed is kept; done_until tells where to continue)."""
     for m in jobs.all_meetings():
+        _stamp_style(m)
         if m["status"] in ("processing", "new", "drafting") or m.get("draft_requested") and m["status"] == "wrapup":
             if m["status"] == "drafting":
                 jobs.update(m["id"], status="wrapup", draft_requested=True)
             _bg(process, m["id"])
             continue
+        if m.get("record_pending") and jobs.claim_record(m["id"], "ממשיך את התיעוד המלא"):
+            _bg(run_sources, m["id"])
         if m["status"] == "recording" and not (recorder.running and recorder.meeting_id == m["id"]):
             with jobs._lock:
                 mm = jobs.load(m["id"])
                 for s in mm["sources"]:
                     if s["status"] == "recording":
-                        s["status"] = "pending" if Path(s["path"]).exists() else "missing"
+                        s["status"] = "pending" if rescue(Path(s["path"])) else "missing"
+                        if s["status"] == "pending" and not s.get("duration"):
+                            s["duration"] = source_from_file(s["path"])["duration"]
                 mm["status"] = "processing"
                 jobs.save(mm)
             _bg(process, m["id"])
@@ -348,21 +429,22 @@ def recover_interrupted():
 def process(mid: str):
     with _mlock(mid):
         try:
-            jobs.update(mid, status="processing", error=None)
+            with jobs._lock:
+                live = _rest_status(mid) == "recording"  # the user went on recording meanwhile
+                jobs.update(mid, error=None, **({} if live else {"status": "processing"}))
             changed = False
             for s in jobs.load(mid)["sources"]:
                 if s["status"] == "pending":
                     changed |= _process_source(mid, _sid(s))
             _summarize_audio(mid)
-            if changed and jobs.read_json(mid, "transcript.json"):
+            if changed and jobs.read_json(mid, "transcript.json") and _rest_status(mid) != "recording":
                 _review(mid)
-            jobs.clear_progress(mid)
-            m = jobs.update(mid, status="wrapup" if not jobs.read_json(mid, "summary.json") else "review")
-            if m.get("draft_requested"):
-                run_draft(mid)
+            _settle(mid)
         except Exception as e:
-            jobs.update(mid, status="wrapup")
-            _fail(mid, e)
+            m = jobs.load(mid)
+            done = all(s["status"] != "pending" for s in m["sources"])
+            jobs.update(mid, status=_rest_status(mid), draft_requested=False)
+            _fail(mid, e, "draft" if m.get("draft_requested") else "review" if done else "process")
 
 
 def _process_source(mid: str, sid: str) -> bool:
@@ -411,7 +493,11 @@ def _load_audio(mid: str, s: dict):
     if s["kind"] == "video":
         rep, data = audio.check(s["path"])
     else:
-        mic, sysa = read_backup(s["path"])
+        try:
+            mic, sysa = read_backup(s["path"])
+        except (OSError, EOFError, wave.Error, ValueError) as e:
+            print("unreadable recording", s["path"], e)
+            return None, {"status": "no_stream", "message": "קובץ ההקלטה פגום, ואי אפשר לקרוא אותו. הסיכום ייכתב מההערות ומההקלטות האחרות."}, None
         rep, data = audio.check(s["path"], audio=np.clip(mic + sysa, -1, 1))
         sys_active = float((audio.second_levels(sysa) > audio.ACTIVE_DB).mean())
         if sys_active > 0.02:
@@ -480,6 +566,7 @@ def _lookup(mid: str):
         folders = clients()
         found = claude_engine.lookup_meeting(start, end, jobs.folder(mid), folders)
         if not found:
+            jobs.update(mid, looked_up=True)
             return
         d = {
             "subject": found.get("subject") or "",
@@ -492,9 +579,12 @@ def _lookup(mid: str):
             d["meeting_type"], d["client"] = "client", found["client"]
         if found.get("folder") in folders:
             d["folder"] = found["folder"]
-        jobs.update(mid, details=d)
+        with jobs._lock:  # what the user already filled in meanwhile stays
+            touched = jobs.load(mid).get("touched") or []
+            jobs.update(mid, looked_up=True, details={k: v for k, v in d.items() if k not in touched})
     except Exception as e:
         print("calendar lookup failed:", e)
+        jobs.update(mid, looked_up=True)
 
 
 def _hotwords(m: dict) -> list[str]:
@@ -541,16 +631,21 @@ def retranscribe(mid: str):
             (f / stale).unlink(missing_ok=True)
         process(mid)
     except Exception as e:
-        _fail(mid, e)
+        _fail(mid, e, "process")
 
 
-def request_draft(mid: str):
+def request_draft(mid: str) -> bool:
     """The user pressed "write the summary". If the recordings are still being processed, the draft
     starts as soon as they are done."""
-    m = jobs.load(mid)
-    if m["status"] in ("recording", "processing", "new") or jobs.busy(mid):
-        jobs.update(mid, draft_requested=True)
-        return False
+    with jobs._lock:
+        m = jobs.load(mid)
+        stage = (m["progress"] or {}).get("stage")
+        if m["status"] == "drafting":
+            raise Busy(BUSY)
+        if m["status"] in ("recording", "processing", "new") or stage in PROCESSING_STAGES:
+            jobs.update(mid, draft_requested=True)
+            return False
+        claim(mid, "draft", "Claude כותב טיוטה")
     _bg(run_draft, mid)
     return True
 
@@ -570,8 +665,17 @@ def fix_segment(mid: str, i: int, text: str):
 
 # ---------- Claude steps ----------
 
-def _summary_from(out: dict) -> dict:
-    return {k: out.get(k) for k in ("subtitle", "topic_short", "meta", "sections")}
+def _summary_from(out: dict, style: str) -> dict:
+    """The summary as it is kept: the style it was written in goes with it, so the document and the corrections
+    stay in that style also when another one is chosen for the meeting later."""
+    s = {k: out.get(k) or "" for k in ("subtitle", "topic_short")}
+    s["meta"] = [[str(c or "") for c in r] for r in out.get("meta") or [] if isinstance(r, list) and len(r) == 2]
+    s["sections"] = []
+    for sec in out.get("sections") or []:
+        items = [it for it in sec.get("items") or [] if it]
+        s["sections"].append({**sec, "title": str(sec.get("title") or ""), "items": items})
+    s["style"] = style
+    return s
 
 
 def _review(mid: str) -> str | None:
@@ -596,18 +700,20 @@ def run_topics(mid: str):
         jobs.set_progress(mid, "topics", None, "Claude מחלק את השיחה לנושאים")
         topics = claude_engine.split_topics(mid, on_event=lambda msg: jobs.set_progress(mid, "topics", None, msg))
         jobs.update(mid, topics=topics)
-        jobs.clear_progress(mid)
+        _settle(mid)
     except Exception as e:
-        _fail(mid, e)
+        jobs.update(mid, draft_requested=False)
+        _fail(mid, e, "topics")
 
 
 def run_review(mid: str):
     try:
         jobs.update(mid, error=None)
         _review(mid)
-        jobs.clear_progress(mid)
+        _settle(mid)
     except Exception as e:
-        _fail(mid, e)
+        jobs.update(mid, draft_requested=False)
+        _fail(mid, e, "review")
 
 
 def run_draft(mid: str):
@@ -615,71 +721,134 @@ def run_draft(mid: str):
         jobs.update(mid, status="drafting", error=None, draft_requested=False)
         f = jobs.folder(mid)
         session = jobs.load(mid).get("review_session")
-        if (f / "transcript.json").exists() and not (f / "transcript_fixed.json").exists():
+        if jobs.read_json(mid, "transcript.json") and not (f / "transcript_fixed.json").exists():
             session = _review(mid)
         jobs.set_progress(mid, "draft", None, "Claude כותב טיוטה")
+        style = claude_engine.summary_style(jobs.load(mid))
         out = claude_engine.draft(mid, on_event=lambda msg: jobs.set_progress(mid, "draft", None, msg), session=session)
-        jobs.write_json(mid, "draft.json", out)
-        jobs.write_json(mid, "summary.json", _summary_from(out))
-        m = jobs.load(mid)
-        chat = m.get("chat", []) + [{"role": "claude", "text": out.get("reply", ""), "at": _now()}]
-        jobs.update(mid, status="review", questions=out.get("questions") or [], chat=chat,
-                    session=out.get("_session"), participants_seen=out.get("participants_seen") or [])
-        jobs.clear_progress(mid)
+        old = jobs.read_json(mid, "summary.json")
+        if old:  # a new draft over an existing summary can be undone
+            jobs.write_json(mid, "summary_prev.json", {"style": export.style_of(jobs.load(mid)["details"], old), **old})
+        summary = _summary_from(out, style)
+        jobs.write_json(mid, "draft.json", {**out, **summary})
+        jobs.write_json(mid, "summary.json", summary)
+        with jobs._lock:
+            m = jobs.load(mid)
+            chat = m.get("chat", []) + [{"role": "claude", "text": out.get("reply") or "", "at": _now()}]
+            jobs.update(mid, approved_at=None, draft_requested=False, questions=out.get("questions") or [], chat=chat,
+                        session=out.get("_session"), participants_seen=out.get("participants_seen") or m.get("participants_seen") or [])
+            jobs.update(mid, status=_rest_status(mid))
+            jobs.clear_progress(mid)
     except Exception as e:
-        jobs.update(mid, status="wrapup")
-        _fail(mid, e)
+        jobs.update(mid, status=_rest_status(mid))
+        _fail(mid, e, "draft")
 
 
 def run_refine(mid: str, instruction: str, shown: str | None = None):
     """`shown` is what the chat shows for a long instruction, e.g. a corrected Word file."""
     try:
+        jobs.write_json(mid, "refine_last.json", {"instruction": instruction, "shown": shown})  # for "try again"
         m = jobs.load(mid)
-        chat = m.get("chat", []) + [{"role": "user", "text": shown or instruction, "at": _now()}]
+        chat = m.get("chat", [])
+        said = {"role": "user", "text": shown or instruction, "at": _now()}
+        if not (chat and chat[-1]["role"] == "user" and chat[-1]["text"] == said["text"]):  # a second try says it once
+            chat = chat + [said]
         jobs.update(mid, chat=chat, error=None)
         jobs.set_progress(mid, "refine", None, "Claude מעדכן את הסיכום")
         summary = jobs.read_json(mid, "summary.json", {})
-        jobs.write_json(mid, "summary_prev.json", summary)
+        style = export.style_of(m["details"], summary)
         out = claude_engine.refine(mid, summary, instruction, m.get("session"),
                                    on_event=lambda msg: jobs.set_progress(mid, "refine", None, msg))
-        jobs.write_json(mid, "summary.json", _summary_from(out))
-        reply = out.get("reply", "")
-        if m["status"] == "approved" and m.get("docx_path"):
+        jobs.write_json(mid, "summary_prev.json", {**summary, "style": style})
+        jobs.write_json(mid, "summary.json", _summary_from(out, style))
+        reply = out.get("reply") or ""
+        if m.get("approved_at") and m.get("docx_path"):
             # an approved summary already has its Word file: keep it in step, ready to send
             jobs.set_progress(mid, "refine", None, "מעדכן את קובץ ה-Word")
             try:
                 export.build(mid)
-                reply = (reply + " " if reply else "") + "קובץ ה-Word עודכן."
-            except export.ExportError as e:
+                reply = (reply + " " if reply else "") + "קובצי ה-Word וה-PDF עודכנו."
+            except Exception as e:
                 reply = (reply + " " if reply else "") + f"את קובץ ה-Word לא הצלחתי לעדכן: {e}"
         chat = chat + [{"role": "claude", "text": reply, "at": _now()}]
         jobs.update(mid, chat=chat, questions=out.get("questions") or [], session=out.get("_session"))
         jobs.clear_progress(mid)
     except Exception as e:
-        _fail(mid, e)
+        _fail(mid, e, "refine")
 
 
 def run_approve(mid: str):
+    """The summary is final: its Word and PDF are made, and the sources next to them. Nothing is deleted here:
+    the recordings stay until the user deletes them, in a step of its own."""
     try:
         jobs.update(mid, error=None)  # a failed earlier try (e.g. the file was open in Word) is no longer the news
-        jobs.set_progress(mid, "approve", None, "בונה את המסמך הסופי")
-        path = export.build(mid)
-        jobs.set_progress(mid, "approve", None, "לומד מהתיקונים שלך לפעם הבאה")
-        draft = jobs.read_json(mid, "draft.json")
-        lessons = []
-        if draft:
-            try:
-                lessons = claude_engine.learn(mid, draft, jobs.read_json(mid, "summary.json", {}))
-            except Exception as e:
-                print("learn failed:", e)
-        jobs.update(mid, status="approved", approved_at=_now(), docx_path=str(path), new_lessons=lessons)
-        # the user's rule: once a summary is approved, every recording and everything made from it goes;
-        # only the Word summary (and the small transcript/notes text) stays
-        jobs.set_progress(mid, "approve", None, "מוחק את ההקלטות, צילומי המסך והשמע המפוענח")
-        purge(mid, [x["path"] for x in media_files(mid)])
+        jobs.set_progress(mid, "approve", None, "בונה את קובצי ה-Word וה-PDF")
+        export.build(mid)
+        jobs.update(mid, status="approved", approved_at=_now(), cleanup_skipped=False)
         jobs.clear_progress(mid)
     except Exception as e:
-        _fail(mid, e)
+        _fail(mid, e, "approve")
+        return
+    start_sources(mid, record=bool(settings().get("auto_record", True)))
+    _learn(mid)
+
+
+def _learn(mid: str):
+    """What the user changed since Claude's draft, as lessons for the next ones. Quietly: the summary is done."""
+    draft, summary = jobs.read_json(mid, "draft.json"), jobs.read_json(mid, "summary.json", {})
+    sig = export.signature(summary)
+    m = jobs.load(mid)
+    if not draft or m.get("learned_sig") == sig:
+        return
+    if draft.get("style") and summary.get("style") and draft["style"] != summary["style"]:
+        return  # not the same kind of summary any more, nothing to compare
+    try:
+        lessons = claude_engine.learn(mid, draft, summary)
+        jobs.update(mid, new_lessons=lessons, learned_sig=sig)
+    except Exception as e:
+        print("learn failed:", e)
+
+
+def start_sources(mid: str, record: bool = True, rewrite: bool = False) -> bool:
+    """Write the full record and the transcript into the meeting's folder, in the background."""
+    if not jobs.claim_record(mid, "מתחיל"):
+        return False
+    jobs.update(mid, record_pending=record, record_error=None)
+    _bg(run_sources, mid, rewrite, record)
+    return True
+
+
+def reopen(mid: str) -> dict:
+    """Back to editing after the approval. The files stay where they are until the next approval."""
+    with jobs._lock:
+        if jobs.busy(mid):
+            raise Busy(BUSY)
+        jobs.update(mid, approved_at=None)
+        return jobs.update(mid, status=_rest_status(mid))
+
+
+def retry(mid: str) -> None:
+    """The step that failed, again."""
+    m = jobs.load(mid)
+    action = m.get("error_action") or ("process" if any(x["status"] == "pending" for x in m["sources"]) else "draft")
+    if action == "refine":
+        last = jobs.read_json(mid, "refine_last.json")
+        if not last:
+            raise ValueError("לא נשמר מה ביקשת לתקן. צריך לבקש שוב.")
+        claim(mid, "refine", "Claude מעדכן את הסיכום")
+        _bg(run_refine, mid, last["instruction"], last.get("shown"))
+    elif action == "draft":
+        request_draft(mid)
+    else:
+        stage, message, fn = {
+            "review": ("review", "Claude בודק ומתקן את התמלול", run_review),
+            "topics": ("topics", "Claude מחלק את השיחה לנושאים", run_topics),
+            "approve": ("approve", "בונה את קובצי ה-Word וה-PDF", run_approve),
+            "email": ("email", "Claude כותב טיוטה ב-Outlook", run_email),
+            "process": ("check", "מתחיל מחדש", process),
+        }[action]
+        claim(mid, stage, message)
+        _bg(fn, mid)
 
 
 def run_email(mid: str):
@@ -689,12 +858,13 @@ def run_email(mid: str):
             raise RuntimeError("קודם צריך לייצא את המסמך.")
         jobs.update(mid, error=None)
         jobs.set_progress(mid, "email", None, "Claude כותב טיוטה ב-Outlook")
-        body = claude_engine.email_draft(mid, m["docx_path"],
+        pdf = m.get("pdf_path")
+        body = claude_engine.email_draft(mid, pdf if pdf and Path(pdf).exists() else m["docx_path"],
                                          on_event=lambda msg: jobs.set_progress(mid, "email", None, msg))
         jobs.update(mid, email_body=body)
         jobs.clear_progress(mid)
     except Exception as e:
-        _fail(mid, e)
+        _fail(mid, e, "email")
 
 
 # ---------- files and cleanup ----------
@@ -706,12 +876,12 @@ def _size(p: Path) -> int:
 
 
 def media_files(mid: str) -> list[dict]:
-    """Big files of a meeting that can go once the summary is approved."""
+    """Big files of a meeting that the user can delete once the summary is done."""
     m = jobs.load(mid)
     f = jobs.folder(mid)
     out = []
-    # kind "recording": Snipping Tool videos, the user's own files: offered for deletion on approval
-    # kind "work": everything the tool made (its audio recordings, stills, decoded audio): deleted on approval
+    # kind "recording": Snipping Tool videos, the user's own files
+    # kind "work": everything the tool made (its audio recordings, stills, decoded audio)
     many = len(m["sources"]) > 1
     for k, s in enumerate(m["sources"]):
         p = Path(s["path"])
@@ -731,15 +901,24 @@ def media_files(mid: str) -> list[dict]:
     return out
 
 
+def has_media(m: dict) -> bool:
+    """Whether a meeting still has recordings or stills, without measuring them."""
+    f = jobs.folder(m["id"])
+    return (f / "frames").exists() or any(Path(s["path"]).exists() for s in m["sources"])
+
+
+KEPT = (("pdf_path", "סיכום הפגישה (PDF, לשליחה)"), ("docx_path", "סיכום הפגישה (Word)"),
+        ("record_pdf", "התיעוד המלא (PDF)"), ("record_path", "התיעוד המלא (Word)"), ("transcript_path", "התמלול המלא (Word)"))
+
+
 def kept_files(mid: str) -> list[dict]:
     f = jobs.folder(mid)
-    media = {x["path"] for x in media_files(mid)}
-    out = [{"path": str(p), "label": p.name, "size": p.stat().st_size}
-           for p in sorted(f.iterdir()) if p.is_file() and str(p) not in media]
     m = jobs.load(mid)
-    if m.get("docx_path") and Path(m["docx_path"]).exists():
-        out.insert(0, {"path": m["docx_path"], "label": "סיכום הפגישה (Word)", "size": _size(Path(m["docx_path"]))})
-    return out
+    media = {x["path"] for x in media_files(mid)}
+    out = [{"path": m[k], "label": label, "size": _size(Path(m[k]))}
+           for k, label in KEPT if m.get(k) and Path(m[k]).exists()]
+    return out + [{"path": str(p), "label": p.name, "size": p.stat().st_size}
+                  for p in sorted(f.iterdir()) if p.is_file() and str(p) not in media]
 
 
 def purge(mid: str, paths: list[str]) -> dict:

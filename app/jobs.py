@@ -6,6 +6,7 @@ audio.npy         decoded 16 kHz audio, reused when re-transcribing (media, dele
 frames/           video stills every N seconds, for Claude to see who is talking (media)
 draft.json        Claude's first draft (kept, to learn from the corrections)
 summary.json      the current, edited summary
+record.json       the full record of the conversation, written on approval (kept)
 """
 from __future__ import annotations
 
@@ -20,6 +21,8 @@ from .config import MEETINGS
 _lock = threading.RLock()
 # progress lives in memory too, so polling does not hit the disk on every tick
 _progress: dict[str, dict] = {}
+# the full record is written next to the meeting's own work, so the summary can still be corrected meanwhile
+_record: dict[str, str] = {}
 
 
 def new_id(when: datetime | None = None) -> str:
@@ -86,16 +89,30 @@ def load(mid: str) -> dict:
                              "offset": 0.0, "status": "done", "done_until": m.get("duration") or 0}
                             for k in ("video", "audio") if old.get(k)]
         m["progress"] = _progress.get(mid)
+        m["record_progress"] = _record.get(mid)
         return m
 
 
 def save(m: dict) -> None:
     with _lock:
-        data = {k: v for k, v in m.items() if k != "progress"}
+        data = {k: v for k, v in m.items() if k not in ("progress", "record_progress")}
         p = folder(m["id"]) / "meeting.json"
         tmp = p.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
-        tmp.replace(p)
+        _replace(tmp, p)
+
+
+def _replace(tmp: Path, p: Path) -> None:
+    """Swap the new file in. Windows refuses while someone (an antivirus, the indexer, a reader) has it open,
+    which passes in a moment."""
+    for k in range(20):
+        try:
+            tmp.replace(p)
+            return
+        except PermissionError:
+            if k == 19:
+                raise
+            time.sleep(0.05)
 
 
 def update(mid: str, **fields) -> dict:
@@ -112,6 +129,34 @@ def update(mid: str, **fields) -> dict:
 
 def set_progress(mid: str, stage: str, pct: float | None = None, message: str = "") -> None:
     _progress[mid] = {"stage": stage, "pct": pct, "message": message, "at": time.time()}
+
+
+def claim(mid: str, stage: str, message: str = "") -> bool:
+    """Take the meeting for one action. False when another one is running, also for two clicks at the same moment."""
+    with _lock:
+        if mid in _progress:
+            return False
+        set_progress(mid, stage, None, message)
+        return True
+
+
+def set_record(mid: str, message: str | None) -> None:
+    if message is None:
+        _record.pop(mid, None)
+    else:
+        _record[mid] = message
+
+
+def claim_record(mid: str, message: str) -> bool:
+    with _lock:
+        if mid in _record:
+            return False
+        _record[mid] = message
+        return True
+
+
+def record_busy(mid: str) -> bool:
+    return mid in _record
 
 
 def clear_progress(mid: str) -> None:
@@ -131,7 +176,11 @@ def read_json(mid: str, name: str, default=None):
 
 
 def write_json(mid: str, name: str, data) -> None:
-    (folder(mid) / name).write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+    with _lock:  # through a temporary file: a reader, or a crash in the middle, never sees half a file
+        p = folder(mid) / name
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+        _replace(tmp, p)
 
 
 def all_meetings() -> list[dict]:

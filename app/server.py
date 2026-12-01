@@ -7,14 +7,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Body, FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import checkup, docx_review, frames, glossary, jobs, pipeline, transcribe
 from .claude_engine import lessons_file, logged_in
-from .config import (BACKUPS, CLIENTS_ROOT, DATA, GLOSSARY, HOME, LESSONS, MEETINGS, PORT, RECORDINGS_DIR, ROOT, clients,
+from .config import (BACKUPS, CLIENTS_ROOT, DATA, GLOSSARY, HOME, MEETINGS, PORT, RECORDINGS_DIR, ROOT, SUMMARIES, clients,
                      save_settings, settings)
-from .export import ExportError, build
+from .export import ExportError, build, edited_by_hand, style_of
 from .export import signature as export_signature
 from .recorder import list_backups, list_microphones, recorder
 from .watcher import check_recording, list_recordings, watcher
@@ -27,7 +27,8 @@ HF_CACHE = HOME / ".cache" / "huggingface" / "hub"
 async def lifespan(_app):
     _lower_priority()
     recorder.mic_id = settings().get("mic_id")  # the microphone the user picked, None = Windows' default
-    watcher.start()
+    if not os.environ.get("MS_NO_WATCH"):  # a test copy leaves the recordings folder to the real tool
+        watcher.start()
     pipeline.recover_interrupted()
     yield
     if recorder.running:
@@ -47,6 +48,13 @@ def _used() -> dict[str, str]:
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.exception_handler(pipeline.Busy)
+async def _is_busy(_request, e):
+    return JSONResponse({"detail": str(e)}, status_code=409)
+
+
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 
 LOCAL_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
@@ -81,7 +89,7 @@ def _meeting(mid: str) -> dict:
 
 def _busy(mid: str):
     if jobs.busy(mid):
-        raise HTTPException(409, "יש פעולה שרצה עכשיו על הפגישה הזו. צריך לחכות שתסתיים.")
+        raise pipeline.Busy(pipeline.BUSY)
 
 
 @app.get("/")
@@ -112,7 +120,7 @@ def state():
         "recorder": recorder.status(),
         "clients": clients(),
         "settings": settings(),
-        "paths": {"recordings": str(RECORDINGS_DIR), "data": str(DATA)},
+        "paths": {"recordings": str(RECORDINGS_DIR), "data": str(DATA), "summaries": str(SUMMARIES)},
     }
 
 
@@ -120,7 +128,9 @@ def _summary_row(m: dict) -> dict:
     d = m["details"]
     return {"id": m["id"], "status": m["status"], "subject": d.get("subject"), "client": d.get("client"),
             "date": d.get("date"), "progress": m.get("progress"), "audio": (m.get("audio_check") or {}).get("status"),
-            "error": m.get("error"), "purged": bool(m.get("purged"))}
+            "error": m.get("error"), "purged": bool(m.get("purged")), "folder": d.get("folder"),
+            "record": m.get("record_progress"), "start": m.get("recorded_start") or m.get("created"),
+            "media_left": m["status"] == "approved" and not m.get("cleanup_skipped") and pipeline.has_media(m)}
 
 
 @app.post("/api/check")
@@ -218,6 +228,12 @@ def get_meeting(mid: str):
     m["has_prev"] = (jobs.folder(mid) / "summary_prev.json").exists()
     # the Word file is behind the summary (unknown for files exported before this was tracked)
     m["docx_stale"] = bool(m.get("docx_path") and m.get("docx_sig") and export_signature(m["summary"]) != m["docx_sig"])
+    m["docx_edited"] = edited_by_hand(m) and bool(m.get("docx_mtime"))
+    m["has_record"] = (jobs.folder(mid) / "record.json").exists()
+    m["style"] = style_of(m["details"], m["summary"])
+    for k in ("docx_path", "pdf_path", "record_path", "record_pdf", "transcript_path", "out_dir"):
+        if m.get(k) and not Path(m[k]).exists():
+            m[k] = None  # moved or deleted outside the tool: don't offer to open it
     fdir = jobs.folder(mid) / "frames"
     m["frames"] = sorted(p.name for p in fdir.glob("*.jpg")) if fdir.exists() else []
     m["media"] = pipeline.media_files(mid)
@@ -227,32 +243,40 @@ def get_meeting(mid: str):
 
 @app.patch("/api/meetings/{mid}")
 def patch_meeting(mid: str, body: dict = Body(...)):
+    """Save what the user changed, and only that: `details` carries just the fields that were edited."""
     _meeting(mid)
-    fields = {k: body[k] for k in ("details", "notes", "hotwords", "topics") if k in body}
-    if fields:
-        jobs.update(mid, **fields)
-    if "summary" in body:
-        jobs.write_json(mid, "summary.json", body["summary"])
+    with jobs._lock:
+        m = jobs.load(mid)
+        fields = {k: body[k] for k in ("details", "notes", "hotwords", "topics") if k in body}
+        if fields.get("details"):  # the calendar lookup leaves these alone
+            fields["touched"] = sorted(set(m.get("touched") or []) | set(fields["details"]))
+        if fields:
+            jobs.update(mid, **fields)
+        if body.get("summary"):
+            if (m["progress"] or {}).get("stage") in ("draft", "refine"):
+                raise pipeline.Busy("Claude כותב עכשיו את הסיכום, אז אי אפשר לשמור בו שינויים עד שיסיים.")
+            cur = jobs.read_json(mid, "summary.json") or {}
+            style = body["summary"].get("style") or cur.get("style")
+            jobs.write_json(mid, "summary.json", {**body["summary"], **({"style": style} if style else {})})
     return {"ok": True}
 
 
 @app.post("/api/meetings/{mid}/draft")
 def draft(mid: str):
     """Write the summary now, or as soon as the recordings are processed."""
-    _meeting(mid)
-    started = pipeline.request_draft(mid)
-    if started:
-        jobs.set_progress(mid, "draft", None, "Claude כותב טיוטה")
-    return {"started": started}
+    m = _meeting(mid)
+    if (m["status"] not in ("recording", "processing", "new", "drafting") and not m["progress"]
+            and not (m.get("notes") or "").strip() and not jobs.read_json(mid, "transcript.json")):
+        raise HTTPException(400, "אין עדיין הערות או תמלול לכתוב מהם סיכום")
+    return {"started": pipeline.request_draft(mid)}
 
 
 @app.post("/api/meetings/{mid}/review")
 def review(mid: str):
     _meeting(mid)
-    _busy(mid)
     if not jobs.read_json(mid, "transcript.json"):
         raise HTTPException(400, "אין תמלול לבדוק")
-    jobs.set_progress(mid, "review", None, "Claude בודק ומתקן את התמלול")
+    pipeline.claim(mid, "review", "Claude בודק ומתקן את התמלול")
     pipeline._bg(pipeline.run_review, mid)
     return {"ok": True}
 
@@ -260,10 +284,9 @@ def review(mid: str):
 @app.post("/api/meetings/{mid}/topics")
 def topics(mid: str):
     _meeting(mid)
-    _busy(mid)
     if not jobs.read_json(mid, "transcript.json"):
         raise HTTPException(400, "אין תמלול לחלק לנושאים")
-    jobs.set_progress(mid, "topics", None, "Claude מחלק את השיחה לנושאים")
+    pipeline.claim(mid, "topics", "Claude מחלק את השיחה לנושאים")
     pipeline._bg(pipeline.run_topics, mid)
     return {"ok": True}
 
@@ -271,10 +294,11 @@ def topics(mid: str):
 @app.post("/api/meetings/{mid}/refine")
 def refine(mid: str, instruction: str = Body(..., embed=True)):
     _meeting(mid)
-    _busy(mid)
     if not jobs.read_json(mid, "summary.json"):
         raise HTTPException(400, "אין עדיין טיוטה")
-    jobs.set_progress(mid, "refine", None, "Claude מעדכן את הסיכום")
+    if not instruction.strip():
+        raise HTTPException(400, "לא כתוב מה לתקן")
+    pipeline.claim(mid, "refine", "Claude מעדכן את הסיכום")
     pipeline._bg(pipeline.run_refine, mid, instruction)
     return {"ok": True}
 
@@ -295,27 +319,49 @@ async def refine_docx(mid: str, file: UploadFile = File(...)):
         raise HTTPException(400, str(e))
     who = ", ".join(sorted(set(review["authors"]) | set(review["comment_authors"])))
     shown = (f"צירפתי גרסה מתוקנת: {name}" + (f" ({who}: {review['changes']} שינויים, {review['comments']} הערות)" if who else ""))
-    jobs.set_progress(mid, "refine", None, "Claude עובר על התיקונים מהקובץ")
+    pipeline.claim(mid, "refine", "Claude עובר על התיקונים מהקובץ")
     pipeline._bg(pipeline.run_refine, mid, docx_review.instruction(review, name), shown)
     return {"ok": True, "shown": shown}
 
 
 @app.post("/api/meetings/{mid}/undo")
 def undo(mid: str):
-    prev = jobs.read_json(mid, "summary_prev.json")
-    if not prev:
-        raise HTTPException(400, "אין גרסה קודמת")
-    cur = jobs.read_json(mid, "summary.json")
-    jobs.write_json(mid, "summary.json", prev)
-    jobs.write_json(mid, "summary_prev.json", cur)
+    m = _meeting(mid)
+    with jobs._lock:
+        _busy(mid)
+        prev = jobs.read_json(mid, "summary_prev.json")
+        if not prev:
+            raise HTTPException(400, "אין גרסה קודמת")
+        cur = jobs.read_json(mid, "summary.json") or {}
+        jobs.write_json(mid, "summary_prev.json", {**cur, "style": style_of(m["details"], cur)})
+        jobs.write_json(mid, "summary.json", prev)
+        if prev.get("style"):
+            jobs.update(mid, details={"summary_style": prev["style"]})
+    return {"ok": True}
+
+
+@app.post("/api/meetings/{mid}/retry")
+def retry(mid: str):
+    """The step that failed, again."""
+    _meeting(mid)
+    try:
+        pipeline.retry(mid)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/meetings/{mid}/dismiss-error")
+def dismiss_error(mid: str):
+    _meeting(mid)
+    jobs.update(mid, error=None)
     return {"ok": True}
 
 
 @app.post("/api/meetings/{mid}/retranscribe")
 def retranscribe(mid: str):
     _meeting(mid)
-    _busy(mid)
-    jobs.set_progress(mid, "transcribe", 0, "מתחיל תמלול מחדש")
+    pipeline.claim(mid, "transcribe", "מתחיל תמלול מחדש")
     pipeline._bg(pipeline.retranscribe, mid)
     return {"ok": True}
 
@@ -323,8 +369,7 @@ def retranscribe(mid: str):
 @app.post("/api/meetings/{mid}/reprocess")
 def reprocess(mid: str):
     _meeting(mid)
-    _busy(mid)
-    jobs.set_progress(mid, "check", None, "מתחיל מחדש")
+    pipeline.claim(mid, "check", "מתחיל מחדש")
     pipeline._bg(pipeline.process, mid)
     return {"ok": True}
 
@@ -332,34 +377,73 @@ def reprocess(mid: str):
 @app.post("/api/meetings/{mid}/export")
 def export_docx(mid: str):
     _meeting(mid)
+    pipeline.claim(mid, "export", "בונה את קובצי ה-Word וה-PDF")
     try:
-        return {"path": str(build(mid))}
+        out = build(mid)
     except ExportError as e:
         raise HTTPException(400, str(e))
+    finally:
+        jobs.clear_progress(mid)
+    if (jobs.folder(mid) / "record.json").exists() or jobs.load(mid).get("transcript_path"):
+        pipeline.start_sources(mid, record=False)  # the name, date or participants may have changed there too
+    return {"path": str(out)}
 
 
 @app.post("/api/meetings/{mid}/approve")
 def approve(mid: str):
-    _meeting(mid)
-    _busy(mid)
-    jobs.set_progress(mid, "approve", None, "בונה את המסמך הסופי")
+    m = _meeting(mid)
+    if not jobs.read_json(mid, "summary.json"):
+        raise HTTPException(400, "אין עדיין סיכום לאשר")
+    if m["status"] in ("recording", "processing", "new"):
+        raise HTTPException(400, "ההקלטה עוד בעיבוד. אפשר לאשר כשהעיבוד יסתיים.")
+    pipeline.claim(mid, "approve", "בונה את קובצי ה-Word וה-PDF")
     pipeline._bg(pipeline.run_approve, mid)
+    return {"ok": True}
+
+
+@app.post("/api/meetings/{mid}/reopen")
+def reopen(mid: str):
+    """Back to editing after the approval."""
+    _meeting(mid)
+    pipeline.reopen(mid)
+    return {"ok": True}
+
+
+@app.post("/api/meetings/{mid}/record")
+def record(mid: str, rewrite: bool = Body(False, embed=True)):
+    """Write (or write again) the full record of the conversation into the meeting's folder."""
+    _meeting(mid)
+    if not jobs.read_json(mid, "summary.json"):
+        raise HTTPException(400, "אין עדיין סיכום")
+    if not pipeline.start_sources(mid, rewrite=rewrite):
+        raise pipeline.Busy("התיעוד המלא כבר נכתב עכשיו.")
+    return {"ok": True}
+
+
+@app.post("/api/meetings/{mid}/cleanup-skip")
+def cleanup_skip(mid: str, skip: bool = Body(True, embed=True)):
+    """The user chose to keep the recordings (or changed their mind)."""
+    _meeting(mid)
+    jobs.update(mid, cleanup_skipped=bool(skip))
     return {"ok": True}
 
 
 @app.post("/api/meetings/{mid}/email")
 def email(mid: str):
     _meeting(mid)
-    _busy(mid)
-    jobs.set_progress(mid, "email", None, "Claude כותב טיוטה ב-Outlook")
+    pipeline.claim(mid, "email", "Claude כותב טיוטה ב-Outlook")
     pipeline._bg(pipeline.run_email, mid)
     return {"ok": True}
 
 
 @app.post("/api/meetings/{mid}/purge")
 def purge(mid: str, paths: list[str] = Body(..., embed=True)):
-    _meeting(mid)
+    m = _meeting(mid)
     _busy(mid)
+    if m["status"] in ("recording", "processing", "new"):
+        raise HTTPException(409, "ההקלטה עוד בעיבוד.")
+    if jobs.record_busy(mid):
+        raise HTTPException(409, "התיעוד המלא עוד נכתב, והוא נעזר בקבצים האלה. אפשר למחוק כשיסתיים.")
     return pipeline.purge(mid, paths)
 
 
@@ -465,7 +549,7 @@ def storage():
     used = _used()
     rows = []
     for m in meetings:
-        rows.append({**_summary_row(m), "folder": str(jobs.folder(m["id"])),
+        rows.append({**_summary_row(m), "folder": str(jobs.folder(m["id"])), "out_dir": m.get("out_dir"),
                      "media": pipeline.media_files(m["id"]), "kept": pipeline.kept_files(m["id"]),
                      "purged_info": m.get("purged")})
     loose = [r for r in list_recordings() if r["path"] not in used]
@@ -478,7 +562,8 @@ def storage():
             {"label": "הקלטות שמע גיבוי של הכלי", "path": str(BACKUPS), "size": _dir_size(BACKUPS)},
             {"label": "תיקיות הפגישות: תמלולים, טיוטות ותמונות", "path": str(MEETINGS), "size": _dir_size(MEETINGS)},
             {"label": "מודל התמלול של ivrit.ai (נשאר, נחוץ לתמלול)", "path": str(model), "size": _dir_size(model)},
-            {"label": "סיכומים סופיים (Word)", "path": str(CLIENTS_ROOT / "<לקוח>" / "סיכומי פגישות"), "size": None},
+            {"label": "סיכומי הפגישות: תיקייה לכל לקוח או פרויקט, ובה תיקייה לכל פגישה (סיכום, תיעוד מלא ותמלול)",
+             "path": str(SUMMARIES), "size": _dir_size(SUMMARIES)},
         ],
         "meetings": rows,
         "loose": loose,
@@ -490,7 +575,8 @@ def delete_recording(path: str = Body(..., embed=True)):
     p = Path(path)
     if p.resolve().parent not in (RECORDINGS_DIR.resolve(), BACKUPS.resolve()) or not p.is_file():
         raise HTTPException(400, "אפשר למחוק כאן רק הקלטות")
-    in_use = any(s["path"] == path for m in jobs.all_meetings() if m["status"] != "approved" for s in m["sources"])
+    in_use = any(s["path"] == path for m in jobs.all_meetings()
+                 if m["status"] != "approved" or jobs.record_busy(m["id"]) for s in m["sources"])
     if in_use:
         raise HTTPException(400, "ההקלטה משמשת פגישה שעוד לא אושרה")
     size = p.stat().st_size
@@ -498,7 +584,7 @@ def delete_recording(path: str = Body(..., embed=True)):
     return {"freed": size}
 
 
-_OPEN_ROOTS = (RECORDINGS_DIR, DATA, CLIENTS_ROOT, HF_CACHE)
+_OPEN_ROOTS = (RECORDINGS_DIR, DATA, CLIENTS_ROOT, SUMMARIES, HF_CACHE)
 
 
 @app.post("/api/open")
@@ -512,7 +598,7 @@ def open_path(path: str = Body(..., embed=True), select: bool = Body(False)):
             raise HTTPException(404, "לא קיים")
         select = False
     if select:
-        subprocess.Popen(["explorer", f"/select,{p}"])
+        subprocess.Popen(f'explorer /select,"{p}"')  # as one line: quoted whole, Explorer ignores a path with spaces or commas
     else:
         os.startfile(p)
     return {"ok": True}
@@ -577,7 +663,7 @@ def get_lessons(style: str = "formal"):
 
 @app.put("/api/lessons")
 def put_lessons(text: str = Body(...), style: str = Body("formal")):
-    lessons_file(style).write_text(text, "utf-8")
+    lessons_file(style).write_text(text, "utf-8", newline="\n")
     return {"ok": True}
 
 
