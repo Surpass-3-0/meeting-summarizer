@@ -704,7 +704,7 @@ def fix_segment(mid: str, i: int, text: str):
 
 # ---------- Claude steps ----------
 
-def _summary_from(out: dict, style: str) -> dict:
+def _summary_from(out: dict, style: str, before: dict | None = None) -> dict:
     """The summary as it is kept: the style it was written in goes with it, so the document and the corrections
     stay in that style also when another one is chosen for the meeting later."""
     s = {k: out.get(k) or "" for k in ("subtitle", "topic_short")}
@@ -713,6 +713,8 @@ def _summary_from(out: dict, style: str) -> dict:
     for sec in out.get("sections") or []:
         items = [it for it in sec.get("items") or [] if it]
         s["sections"].append({**sec, "title": str(sec.get("title") or ""), "items": items})
+    if style == "brief" and not claude_engine.owner_first(before):
+        claude_engine.task_first(s["sections"])
     s["style"] = style
     return s
 
@@ -799,7 +801,7 @@ def run_refine(mid: str, instruction: str, shown: str | None = None):
         out = claude_engine.refine(mid, summary, instruction, m.get("session"),
                                    on_event=lambda msg: jobs.set_progress(mid, "refine", None, msg))
         jobs.write_json(mid, "summary_prev.json", {**summary, "style": style})
-        jobs.write_json(mid, "summary.json", _summary_from(out, style))
+        jobs.write_json(mid, "summary.json", _summary_from(out, style, before=summary))
         reply = out.get("reply") or ""
         if m.get("approved_at") and m.get("docx_path"):
             # an approved summary already has its Word file: keep it in step, ready to send

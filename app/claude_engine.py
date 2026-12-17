@@ -356,7 +356,7 @@ BRIEF_SCHEMA = """{
       {"owner": "<short label>:", "text": "<one noun-phrase sentence>"},
       {"p": "<optional closing sentence of the section>"} ] },
     { "title": "צעדים להמשך", "items": [
-      {"owner": "<Surpass, the organization, or a first name> -", "text": "<one action, with its date only when one was set>"},
+      {"text": "<the task: one action, with its date only when one was set, no period at the end>", "by": "<who it is on: Surpass, the organization, or a first name>"},
       {"p": "<optional: בנוסף סוכם כי ...>"} ] }
   ],
   "participants_seen": ["<names you identified from the video tiles or the transcript>"],
@@ -420,8 +420,9 @@ BRIEF_STYLE = """# סגנון: סיכום תמציתי, לפי אור (גובר 
   המשפט אומר מה הצורך או הכיוון ולשם מה. בלי רקע, בלי דוגמאות, בלי סוגריים ובלי הסבר טכני.
 - **נקודה אחת לנושא:** נקודות שאומרות אותו דבר מזוויות שונות נכתבות כבולט אחד. נקודה שלא הובילה לדרישה, להחלטה או לצעד לא נכנסת.
 - **בלי ייחוס לדוברים** ("אלכס ציין", "נשאל") ובלי ציטוטים. כותבים מה עלה, לא מי אמר. שמות מופיעים רק בשורת המשתתפים ובצעדים להמשך.
-- **צעדים להמשך:** בולט לכל צעד. owner הוא "Surpass -", שם הארגון ("חוצה ישראל -") או שם פרטי ("אלכס -") כשהצעד שלו אישית.
-  text מתחיל בשם פעולה: "העלאת גרסה ... עד 03.12.", "העברת דוגמאות ... לטובת ...". המועד, כשיש, הוא חלק מהמשפט ("עד 06.12",
+- **צעדים להמשך:** בולט לכל צעד, **קודם המשימה ובסוף האחראי**: "העלאת גרסה ... עד 03.12 - **Surpass**" (המקף והדגשת האחראי נעשים בעיצוב).
+  by הוא "Surpass", שם הארגון ("חוצה ישראל") או שם פרטי ("אלכס") כשהצעד שלו אישית. הוא לא חוזר בתוך text ואין בו מקף או נקודתיים.
+  text מתחיל בשם פעולה ונגמר בלי נקודה: "העלאת גרסה ... עד 03.12", "העברת דוגמאות ... לטובת ...". המועד, כשיש, הוא חלק מהמשימה ("עד 06.12",
   "תוך שבוע ממועד קבלתם"). למשימה של הלקוח שלא נאמר לה מועד לא כותבים מועד, וגם לא "בהקדם". 3 עד 7 צעדים, ומאחדים צעדים קרובים של אותו אחראי.
   הסכמה על דרך עבודה שאינה משימה של מישהו נכתבת בסוף הסעיף כפסקה (p): "בנוסף סוכם כי ...". לא חובה.
 - **טון:** עברית ניהולית, עניינית ומאופקת, שמתאימה לשליחה להנהלה של הלקוח. לשון מכובדת אבל פשוטה, משפטים שלמים שמסתיימים בנקודה.
@@ -429,16 +430,53 @@ BRIEF_STYLE = """# סגנון: סיכום תמציתי, לפי אור (גובר 
 - בלי פסיק לפני ו' החיבור."""
 
 
+STEPS = "צעדים להמשך"  # the brief style's closing section
+_STEP_OWNER = re.compile(r"^(.{1,40}?)\s*[-–:]$")
+
+
+def task_first(sections: list[dict]) -> None:
+    """In the brief style a step is the task and then who it is on, also when Claude wrote it the other way around."""
+    for sec in sections:
+        if STEPS not in str(sec.get("title") or ""):
+            continue
+        for it in sec.get("items") or []:
+            if not isinstance(it, dict) or not {"owner", "by"} & set(it):
+                continue
+            who, text = str(it.pop("owner", "") or "").strip(), str(it.get("text") or "").strip()
+            by = str(it.get("by") or "").strip() or who
+            m = _STEP_OWNER.match(by)
+            it.update(text=text[:-1] if text.endswith(".") and not text.endswith("..") else text, by=m[1] if m else by)
+
+
+def owner_first(summary: dict | None) -> bool:
+    """A brief summary from before this order: its steps stay the way they were approved."""
+    return any(isinstance(it, dict) and "owner" in it
+               for sec in (summary or {}).get("sections") or [] if STEPS in str(sec.get("title") or "")
+               for it in sec.get("items") or [])
+
+
+def _example_steps(text: str) -> str:
+    """Or's summaries were written with the owner first. Claude sees their steps in the order used now; the files stay."""
+    out, steps = [], False
+    for line in text.splitlines():
+        if line.startswith("**"):
+            steps = STEPS in line
+        m = re.match(r"- \*\*(.+?)\s*-\*\*\s*(.+?)\.?$", line) if steps else None
+        out.append(f"- {m[2]} - **{m[1]}**" if m else line)
+    return "\n".join(out)
+
+
 def _brief_examples() -> str:
     try:
         files = sorted(BRIEF_EXAMPLES.glob("*.txt"))[:3]
-        texts = [f.read_text("utf-8").strip() for f in files]
+        texts = [_example_steps(f.read_text("utf-8").strip()) for f in files]
     except OSError:
         return ""
     if not texts:
         return ""
     return ("# סיכומים שאור כתב בעצמו. ככה זה צריך להיראות: באורך, במבנה, בטון וברמת הפירוט\n"
-            "(תווית מודגשת בתחילת בולט מסומנת ב-**. התוכן שלהם שייך לפגישות אחרות, לא להעתיק ממנו עובדות.)\n\n"
+            "(הטקסט המודגש מסומן ב-**. בצעדים להמשך הסדר כאן כבר הותאם לכלל: קודם המשימה ובסוף האחראי. "
+            "התוכן שלהם שייך לפגישות אחרות, לא להעתיק ממנו עובדות.)\n\n"
             + "\n\n---\n\n".join(texts))
 
 
@@ -519,7 +557,8 @@ def _meeting_context(m: dict, segments: list[dict], frames: list[str], style: st
         ]
     prev = _previous_summary(m, style)
     if prev:
-        parts += ["## סיכום קודם של אותו לקוח (רק לטון ולסגנון, לא לתוכן)", prev, ""]
+        note = ", ולא לסדר בצעדים להמשך: קודם המשימה ובסוף האחראי" if style == "brief" else ""
+        parts += [f"## סיכום קודם של אותו לקוח (רק לטון ולסגנון, לא לתוכן{note})", prev, ""]
     return "\n".join(parts)
 
 
@@ -747,7 +786,8 @@ STYLE_ASK = {
 STYLE_CLOSING = {
     "natural": "בסוף בא \"מה הלאה\", עם הוחלט, עוד פתוח ומשימות, אם היה משהו כזה בשיחה. "
                "כל המשימות של כל הצדדים נכנסות רק לטבלת tasks, לא כבולטים בסעיפי התוכן, ולכל אחת יש אחראי ומועד. ",
-    "brief": "הסעיף האחרון ב-sections הוא תמיד \"צעדים להמשך\", וכל הצעדים של כל הצדדים נמצאים רק בו. ",
+    "brief": "הסעיף האחרון ב-sections הוא תמיד \"צעדים להמשך\". כל הצעדים של כל הצדדים נמצאים רק בו, "
+             "ובכל צעד קודם המשימה (text, כולל המועד) ובסוף האחראי (by). ",
     "formal": "הסעיף האחרון ב-sections הוא תמיד \"המשך עבודה\", עם שלושת החלקים בסדר הזה: מה סוכם, נושאים פתוחים ומשימות. "
               "כל המשימות של כל הצדדים נכנסות רק לטבלת tasks, לא כבולטים בסעיפי התוכן, ולכל אחת יש אחראי ומועד. ",
 }

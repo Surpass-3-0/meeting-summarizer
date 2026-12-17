@@ -162,7 +162,7 @@ def keep_old(out_dir: Path, files: list[Path], note: str = "") -> None:
             raise ExportError(f"לא הצלחתי לשמור עותק של הגרסה הקודמת: {e}")
 
 
-STYLE_NAME = {"formal": "פורמלי", "brief": "תמציתי", "technical": "טכני", "natural": "טבעי"}
+STYLE_NAME = {"formal": "פורמלי", "technical": "טכני", "natural": "טבעי"}  # the brief style's name stays out of file names
 
 
 def edited_by_hand(m: dict) -> bool:
@@ -303,7 +303,7 @@ def _clean_item(it, style: str):
         return None
     if "nested" in it:
         items = [x for x in (_clean_item(n, style) for n in it["nested"] or []) if x is not None]
-        items = [x if isinstance(x, str) or "owner" in x or "bold" in x else _text(next(iter(x.values()), "")) for x in items]
+        items = [x if isinstance(x, str) or {"owner", "bold", "by"} & set(x) else _text(next(iter(x.values()), "")) for x in items]
         return {"nested": items} if items else None
     if "tasks" in it:
         rows = [[_text(c) for c in (list(r) + ["", "", ""])[:3]] for r in it["tasks"] or [] if isinstance(r, list)]
@@ -311,6 +311,11 @@ def _clean_item(it, style: str):
         return {"tasks": rows} if rows else None
     if "table" in it:
         return _clean_table(it)
+    if "by" in it:  # a step: the task and then, in bold, who it is on
+        by, text = _text(it.get("by")), _text(it.get("text"))
+        if style == "natural" or not (by and text):
+            return " - ".join(x for x in (text, by) if x) or None
+        return {"text": text, "by": by}
     if "owner" in it:
         owner, text = _text(it.get("owner")), _text(it.get("text"))
         return {"owner": owner, "text": text} if owner else text or None

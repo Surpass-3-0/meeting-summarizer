@@ -1732,7 +1732,7 @@ function tidySummary(s) {
   s.sections = (s.sections || []).filter((x) => x && typeof x === "object");
   for (const sec of s.sections) {
     sec.items = (sec.items || []).filter((it) => it != null).map((it) => (typeof it === "object" ? it : String(it)))
-      .map((it) => (typeof it === "object" && !["nested", "sub", "tasks", "table", "image", "quote", "callout", "owner", "bold", "p"].some((k) => k in it)
+      .map((it) => (typeof it === "object" && !["nested", "sub", "tasks", "table", "image", "quote", "callout", "owner", "by", "bold", "p"].some((k) => k in it)
         ? String(it.text ?? Object.values(it)[0] ?? "") : it));
   }
   return s;
@@ -1911,24 +1911,28 @@ function renderSummary(M) {
         return;
       }
       const isOwner = it && typeof it === "object" && "owner" in it;
+      const isBy = it && typeof it === "object" && "by" in it;  // a step of the brief style: the task, then who it is on
       const isBold = it && typeof it === "object" && "bold" in it;
       const isPara = it && typeof it === "object" && "p" in it;
-      const key = isOwner ? "text" : isPara ? "p" : "bold";
+      const key = isOwner || isBy ? "text" : isPara ? "p" : "bold";
       const now = () => (typeof sec.items[ii] === "string" ? sec.items[ii] : it[key]) || "";  // what is written there now
+      const whole = () => (isBy && it.by ? `${now()} - ${it.by}` : now());  // who it is on stays in the line
       const setText = (v) => { if (typeof it === "string") sec.items[ii] = v; else it[key] = v; scheduleSave(M); };
-      const txt = editable(now(), setText, { cls: "txt-inner", ph: isPara ? "פסקה" : "בולט", onEnter: addAfter, onEmptyBackspace: backspace });
+      const txt = editable(now(), setText, { cls: "txt-inner", ph: isPara ? "פסקה" : isBy ? "המשימה" : "בולט", onEnter: addAfter, onEmptyBackspace: backspace });
       txt.dataset.b = `${si}-${ii}`;
       const line = h("span", { class: "txt" },
         isOwner ? editable(it.owner, (v) => { it.owner = v; scheduleSave(M); }, { cls: "owner", ph: "תווית" }) : null,
-        isOwner ? " " : null, txt);
-      const last = si === s.sections.length - 1;
-      const label = brief ? (last ? "Surpass -" : "נושא:") : "באחריותנו";
+        isOwner ? " " : null, txt,
+        isBy ? h("span", { class: "by" }, " - ", editable(it.by, (v) => { it.by = v; scheduleSave(M); }, { cls: "owner", ph: "אחראי" })) : null);
+      const step = brief && si === s.sections.length - 1;
+      const label = brief ? "נושא:" : "באחריותנו";
       items.append(h("li", { class: `bl ${isBold ? "boldline" : ""} ${isPara ? "para" : ""}` }, line, h("span", { class: "tools" },
-        tool("owner", isOwner ? (brief ? "הסר את התווית" : "הסר אחריות") : brief ? "הוסף תווית מודגשת בתחילת השורה" : "סמן אחריות (באחריותנו / באחריות...)", () => {
-          sec.items[ii] = isOwner ? now() : { owner: label, text: now() }; rerender();
+        tool("owner", isBy ? "הסר את האחראי" : isOwner ? (brief ? "הסר את התווית" : "הסר אחריות") : step ? "הוסף אחראי בסוף השורה"
+          : brief ? "הוסף תווית מודגשת בתחילת השורה" : "סמן אחריות (באחריותנו / באחריות...)", () => {
+          sec.items[ii] = isOwner || isBy ? now() : step ? { text: now(), by: "Surpass" } : { owner: label, text: now() }; rerender();
         }),
-        brief || isPara ? tool("file", isPara ? "הפוך לבולט" : "הפוך לפסקה בלי בולט", () => { sec.items[ii] = isPara ? now() : { p: now() }; rerender(); }) : null,
-        tool("bold", isBold ? "בטל הדגשה" : "הדגש את כל השורה", () => { sec.items[ii] = isBold ? now() : { bold: now() }; rerender(); }),
+        brief || isPara ? tool("file", isPara ? "הפוך לבולט" : "הפוך לפסקה בלי בולט", () => { sec.items[ii] = isPara ? now() : { p: whole() }; rerender(); }) : null,
+        tool("bold", isBold ? "בטל הדגשה" : "הדגש את כל השורה", () => { sec.items[ii] = isBold ? now() : { bold: whole() }; rerender(); }),
         brief ? null : tool("indent", "הזח (תת-בולט)", () => {
           const prevIt = sec.items[ii - 1];
           if (prevIt && prevIt.nested) { prevIt.nested.push(now()); sec.items.splice(ii, 1); } else sec.items[ii] = { nested: [now()] };
