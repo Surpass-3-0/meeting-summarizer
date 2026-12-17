@@ -192,6 +192,7 @@ function statusPill(m) {
     return h("span", { class: "pill accent" }, icon("loader", "spin"), `${STAGE[m.progress.stage] || ""} ${Math.round(m.progress.pct * 100)}%`);
   }
   if (m.progress) return h("span", { class: "pill accent" }, icon("loader", "spin"), STAGE[m.progress.stage] || "עובד");
+  if (m.held) return h("span", { class: "pill warn" }, "מחכה לאישור תמלול");
   const [cls, label] = STATUS[m.status] || ["neutral", m.status];
   return h("span", { class: `pill ${cls}` }, label);
 }
@@ -668,7 +669,8 @@ function homeView(s, highlight) {
       h("p", { class: "hello" }, live ? "יש פגישה בהקלטה" : "מתחילים פגישה?"),
       h("p", { class: "lead", style: "margin:0" }, live
         ? "ההקלטה רצה. אפשר לחזור לפגישה כדי לכתוב הערות ולסיים."
-        : "לחיצה אחת מקליטה את השמע ומתמללת תוך כדי, ובפגישה ברשת גם שומרת צילום מסך של המסך שבחרת. בסוף לוחצים \"סיימתי\", משלימים הערות, ורק אז Claude כותב את הסיכום."),
+        : (window.__settings?.live_transcribe ? "לחיצה אחת מקליטה את השמע ומתמללת תוך כדי." : "לחיצה אחת מקליטה את השמע. התמלול מתחיל רק אחרי הפגישה, כשתאשר אותו, כדי שהמחשב לא יהיה עמוס בזמן הפגישה.")
+          + " בפגישה ברשת נשמר גם צילום מסך של המסך שבחרת. בסוף לוחצים \"סיימתי\" ומשלימים הערות. רק אז Claude כותב את הסיכום."),
       live ? null : h("a", { href: "#/check", class: "btn sm ghost", style: "margin-top:12px;width:fit-content" }, icon("mic"), "בדיקת מיקרופון, שמע ו-Claude לפני פגישה")),
     live ? h("a", { class: "btn primary hero-btn", href: `#/m/${s.recorder.meeting_id}` }, icon("back"), "חזרה לפגישה")
       : h("button", { class: "btn primary hero-btn", onclick: (e) => startMeeting(null, e.currentTarget, homeCapture) },
@@ -940,8 +942,9 @@ const place = (d) => [d.details.folder, d.details.client, d.details.meeting_type
 const STEPS = ["הקלטה", "תמלול ובדיקה", "סיום והערות", "סיכום", "אישור", "מחיקת קבצים"];
 function stepsOf(d) {
   const stage = d.progress?.stage;
+  const held = (d.sources || []).some((s) => s.status === "held");  // recorded; the transcription waits for the OK
   const rest = d.status === "recording" ? 0
-    : ["processing", "new"].includes(d.status) ? 1
+    : ["processing", "new"].includes(d.status) || held ? 1
       : d.approved_at || d.status === "approved" ? ((d.media || []).length && !d.cleanup_skipped ? 5 : 6)
         : d.status === "drafting" || d.summary ? 3 : 2;
   const now = d.status === "recording" ? 0
@@ -1040,7 +1043,7 @@ function renderLive(M) {
     L.card = h("div", { class: "card live" },
       h("div", { class: "live-top" },
         h("span", { class: "rec-dot", "aria-hidden": "true" }),
-        h("div", {}, L.time, h("div", { class: "muted small" }, "מקליט ומתמלל תוך כדי")),
+        h("div", {}, L.time, h("div", { class: "muted small" }, window.__settings?.live_transcribe ? "מקליט ומתמלל תוך כדי" : "מקליט. התמלול יתחיל אחרי הפגישה, באישור שלך")),
         L.meters,
         h("button", { class: "btn primary hero-btn", onclick: () => finishMeeting(M.id) },
           h("span", { style: "width:12px;height:12px;background:currentColor;border-radius:2px" }), "סיימתי את הפגישה")),
@@ -1050,7 +1053,8 @@ function renderLive(M) {
         L.mic = h("details", { class: "live-capture" }, L.micSummary = h("summary", {}, "מיקרופון"), micPicker()),
         h("details", { class: "live-capture" }, h("summary", {}, "סוג הפגישה וצילום מסך (אפשר לשנות גם עכשיו)"),
           capturePicker(cap, save, { thumbs: false })),
-        h("div", { class: "muted small" }, "כותבים הערות כאן למטה תוך כדי הפגישה. התמלול מתעדכן בלשונית בצד.", L.outputs)));
+        h("div", { class: "muted small" }, "כותבים הערות כאן למטה תוך כדי הפגישה. "
+          + (window.__settings?.live_transcribe ? "התמלול מתעדכן בלשונית בצד." : "התמלול יתחיל אחרי הפגישה, כשתאשר אותו, כדי שהמחשב לא יהיה עמוס בזמן הפגישה."), L.outputs)));
     fill(M.el.stage, L.card);
   }
   const L = M.live;
@@ -1125,6 +1129,18 @@ function topicsBox(M) {
 function renderWrapup(M) {
   const d = M.data;
   const busy = ["processing", "new"].includes(d.status) || !!d.progress;
+  const held = d.sources.filter((s) => s.status === "held");
+  const heldMin = Math.max(1, Math.round(held.reduce((a, s) => a + (s.duration || 0), 0) / 60));
+  const askBox = held.length ? h("div", { class: "banner warn" }, icon("mic"),
+    h("div", { style: "flex:1" }, h("b", {}, "להתחיל את התמלול?"),
+      h("p", { style: "margin:4px 0 0" }, `ההקלטה נשמרה (${heldMin} דק'). התמלול לוקח בערך ${Math.max(1, Math.round(heldMin / 3))} דק' ומעמיס על המחשב. לכן הוא מחכה לאישור שלך. אפשר בינתיים להשלים הערות ופרטים.`)),
+    h("button", {
+      class: "btn primary", onclick: async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        if (!(await start(M, "transcribe", {}, "transcribe", "מתחיל את התמלול"))) btn.disabled = false;
+      },
+    }, icon("check"), "כן, להתחיל תמלול")) : null;
   const fixed = d.transcript_fixed || [];
   const unclear = fixed.map((s, i) => ({ s, i })).filter(({ s }) => s.unclear);
   const shown = M.showAllUnclear ? unclear : unclear.slice(0, 5);
@@ -1156,7 +1172,7 @@ function renderWrapup(M) {
   });
   instr.value = d.details.instructions || "";
   const goButton = (cls) => h("button", {
-    class: `btn primary ${cls}`, disabled: !!d.draft_requested,
+    class: `btn primary ${cls}`, disabled: !!d.draft_requested || held.length > 0,
     onclick: async (e) => {
       e.currentTarget.disabled = true;
       const btn = e.currentTarget;
@@ -1164,12 +1180,13 @@ function renderWrapup(M) {
       const r = await start(M, "draft", {}, "draft", "Claude כותב טיוטה");
       if (!r) btn.disabled = false;
     },
-  }, icon("sparkles"), d.draft_requested ? "הסיכום ייכתב כשהתמלול יסתיים" : busy ? "סיימתי, כתוב סיכום כשהתמלול יסתיים" : "סיימתי, כתוב סיכום");
+  }, icon("sparkles"), held.length ? "כתוב סיכום (אחרי אישור התמלול)" : d.draft_requested ? "הסיכום ייכתב כשהתמלול יסתיים" : busy ? "סיימתי, כתוב סיכום כשהתמלול יסתיים" : "סיימתי, כתוב סיכום");
   const go = goButton("hero-btn");
   const goTop = unclear.length > 1 ? goButton("") : null;
   fill(M.el.stage, h("div", { class: "card wrap" },
     h("div", { class: "card-head" }, icon("check"), h("h2", {}, "סיום הפגישה"), h("span", { class: "spacer" }), goTop),
     h("div", { class: "card-body stack", style: "gap:16px" },
+      askBox,
       h("p", { style: "margin:0" }, "לפני ש-Claude כותב את הסיכום: להשלים את ההערות, לבדוק מי השתתף ומה הלקוח, ולעבור על הקטעים הלא ברורים.",
         busy ? " התמלול והבדיקה עוד רצים, אפשר להתחיל בינתיים." : ""),
       topicsBox(M),
@@ -1563,6 +1580,8 @@ function transcriptPanel(M) {
   }));
   const empty = !d.transcript.length ? h("div", { class: "empty" },
     d.progress?.stage === "transcribe" ? "התמלול מתחיל. השורות יופיעו כאן תוך כדי." :
+      d.status === "recording" && !window.__settings?.live_transcribe ? "התמלול יתחיל אחרי הפגישה, כשתאשר אותו, כדי שהמחשב לא יהיה עמוס בזמן הפגישה." :
+      d.sources.some((s) => s.status === "held") ? "התמלול מחכה לאישור שלך: \"כן, להתחיל תמלול\" בכרטיס סיום הפגישה." :
       d.audio_check && !d.audio_check.used ? "אין תמלול, כי אין שמע בהקלטה." : "אין תמלול.") : null;
   M.el.panelBody = h("div", { class: "panel-body", onwheel: () => { M.userScrolling = true; clearTimeout(M.us); M.us = setTimeout(() => { M.userScrolling = false; }, 4000); } },
     empty || M.el.segs);
@@ -2246,6 +2265,10 @@ async function Lessons(here) {
       h("input", { type: "checkbox", "data-k": "auto_record", checked: s.auto_record !== false, style: "accent-color:var(--accent);width:16px;height:16px;margin-top:4px" }),
       h("span", {}, h("b", {}, "לכתוב תיעוד מלא אחרי כל אישור"), h("br"),
         h("span", { class: "muted small" }, "מסמך פנימי עם כל מה שנאמר, בתיקייה \"מקורות\" של הפגישה. בלי הסימון נשמר שם רק התמלול, ואפשר לבקש את התיעוד בדף הפגישה."))),
+    h("label", { class: "row", style: "align-items:flex-start;flex-wrap:nowrap" },
+      h("input", { type: "checkbox", "data-k": "live_transcribe", checked: !!s.live_transcribe, style: "accent-color:var(--accent);width:16px;height:16px;margin-top:4px" }),
+      h("span", {}, h("b", {}, "לתמלל כבר בזמן ההקלטה"), h("br"),
+        h("span", { class: "muted small" }, "התמלול מוכן כמעט מיד בסוף הפגישה, אבל מודל התמלול מעמיס על המחשב בזמן הפגישה. בלי הסימון הכלי שואל אחרי \"סיימתי\" אם להתחיל את התמלול. הוא מתחיל רק כשמאשרים ולוקח בערך שליש מאורך ההקלטה (פגישה של שעה: כ-20 דקות). כל עיבוד אחר מחכה גם הוא לסוף ההקלטה."))),
     h("div", { class: "row" }, h("button", {
       class: "btn primary", onclick: async () => {
         const vals = {};

@@ -1,7 +1,8 @@
 """The flow for one meeting. A meeting has one or more recordings (sources) on one timeline:
 a live recording made by the tool, Snipping Tool videos, or earlier backup audio.
 
-live:   start_live -> audio + screenshots + transcription in chunks while recording -> stop_live
+live:   start_live -> audio + screenshots (+ transcription in chunks, setting live_transcribe) -> stop_live
+        -> without live_transcribe the recording is "held" until the user approves it (start_transcription)
 files:  start_meeting / attach -> audio check -> video stills -> transcription
 then:   Claude reviews the transcript -> status "wrapup" (the user finishes notes and details)
         -> request_draft (only when the user says so) -> draft -> edit -> approve (Word, PDF and the sources)
@@ -295,18 +296,19 @@ def stop_live(mid: str) -> dict:
     if not recorder.running or recorder.meeting_id != mid:
         raise RuntimeError("הפגישה הזו לא מוקלטת עכשיו.")
     path = recorder.stop()
+    held = not settings()["live_transcribe"]  # the transcription waits for the user's OK, like the other steps
     with jobs._lock:
         m = jobs.load(mid)
         for k, s in enumerate(m["sources"]):
             if s["status"] == "recording":
                 with wave.open(str(path), "rb") as w:
                     s["duration"] = w.getnframes() / w.getframerate()
-                s["status"] = "pending"
+                s["status"] = "held" if held else "pending"
         m["status"] = "processing"
         end = max(datetime.fromisoformat(s["start"]).timestamp() + (s["duration"] or 0) for s in m["sources"])
         m["duration"] = end - datetime.fromisoformat(m["recorded_start"]).timestamp()
         jobs.save(m)
-    jobs.set_progress(mid, "transcribe", None, "מסיים את התמלול")
+    jobs.set_progress(mid, "check" if held else "transcribe", None, "שומר את ההקלטה" if held else "מסיים את התמלול")
 
     def finish():
         t = _live_threads.pop(mid, None)
@@ -318,8 +320,9 @@ def stop_live(mid: str) -> dict:
 
 
 def _live_loop(mid: str, sid: str):
-    """While recording: a screenshot every N seconds and transcription in chunks, so the transcript
-    is almost ready when the meeting ends."""
+    """While recording: a screenshot every N seconds. With the setting live_transcribe also transcription in chunks,
+    so the transcript is almost ready when the meeting ends. Off (the default since 2026-12-09: whisper on every core
+    stalled the computer during meetings), the final pass after "סיימתי" transcribes the whole recording."""
     every = settings()["frame_interval_sec"]
     fdir = jobs.folder(mid) / "frames"
     offset = _source(mid, sid)["offset"]
@@ -336,13 +339,14 @@ def _live_loop(mid: str, sid: str):
             next_shot = (int(el // every) + 1) * every
         if el >= next_chunk:
             next_chunk = el + LIVE_CHUNK_SEC
-            try:
-                before = done
-                done = _live_chunk(mid, sid, offset, done)
-                if done - before > (LIVE_MAX_CHUNK_SEC - 10) * audio.SR:  # behind: take the next piece right away
-                    next_chunk = time.time() - t0
-            except Exception:
-                traceback.print_exc()
+            if settings()["live_transcribe"]:  # read each round, so a change in the settings works mid-meeting
+                try:
+                    before = done
+                    done = _live_chunk(mid, sid, offset, done)
+                    if done - before > (LIVE_MAX_CHUNK_SEC - 10) * audio.SR:  # behind: take the next piece right away
+                        next_chunk = time.time() - t0
+                except Exception:
+                    traceback.print_exc()
         time.sleep(0.5)
 
 
@@ -416,8 +420,9 @@ def recover_interrupted():
                 mm = jobs.load(m["id"])
                 for s in mm["sources"]:
                     if s["status"] == "recording":
-                        s["status"] = "pending" if rescue(Path(s["path"])) else "missing"
-                        if s["status"] == "pending" and not s.get("duration"):
+                        held = not settings()["live_transcribe"]
+                        s["status"] = ("held" if held else "pending") if rescue(Path(s["path"])) else "missing"
+                        if s["status"] in ("pending", "held") and not s.get("duration"):
                             s["duration"] = source_from_file(s["path"])["duration"]
                 mm["status"] = "processing"
                 jobs.save(mm)
@@ -453,6 +458,7 @@ def _process_source(mid: str, sid: str) -> bool:
     all_ = jobs.load(mid)["sources"]
     n, k = len(all_), next(i for i, x in enumerate(all_) if _sid(x) == sid)
     label = f" (הקלטה {k + 1} מתוך {n})" if n > 1 else ""
+    _wait_for_recording(mid, label)
     jobs.set_progress(mid, "check", None, "בודק שיש שמע בהקלטה" + label)
     data, report, levels = _load_audio(mid, s)
     _set_source(mid, sid, check=report)
@@ -476,6 +482,17 @@ def _process_source(mid: str, sid: str) -> bool:
             added = bool(segs)
     _set_source(mid, sid, status="done", done_until=(len(data) / audio.SR) if data is not None else 0)
     return added
+
+
+def _wait_for_recording(mid: str, label: str):
+    """Without live transcription, nothing heavy runs while a meeting is being recorded: the processing of an earlier
+    meeting (or of this one, if the user went on recording) waits for the recording to end."""
+    waiting = False
+    while recorder.running and not settings()["live_transcribe"]:
+        if not waiting:
+            jobs.set_progress(mid, "transcribe", None, "התמלול יתחיל כשההקלטה שרצה עכשיו תסתיים, כדי לא להאט את המחשב" + label)
+            waiting = True
+        time.sleep(2)
 
 
 def _load_audio(mid: str, s: dict):
@@ -634,6 +651,26 @@ def retranscribe(mid: str):
         _fail(mid, e, "process")
 
 
+def start_transcription(mid: str) -> dict:
+    """The user approved the transcription of the recordings held after "סיימתי"."""
+    with jobs._lock:
+        m = jobs.load(mid)
+        if m["progress"] and m["progress"]["stage"] not in PROCESSING_STAGES:
+            raise Busy(BUSY)
+        held = [s for s in m["sources"] if s["status"] == "held"]
+        if not held:
+            raise Busy("אין הקלטה שמחכה לתמלול.")
+        for s in held:
+            s["status"] = "pending"
+        if m["status"] != "recording":
+            m["status"] = "processing"
+        m["error"] = None
+        jobs.save(m)
+    jobs.set_progress(mid, "transcribe", None, "מתחיל את התמלול")
+    _bg(process, mid)
+    return jobs.load(mid)
+
+
 def request_draft(mid: str) -> bool:
     """The user pressed "write the summary". If the recordings are still being processed, the draft
     starts as soon as they are done."""
@@ -642,6 +679,8 @@ def request_draft(mid: str) -> bool:
         stage = (m["progress"] or {}).get("stage")
         if m["status"] == "drafting":
             raise Busy(BUSY)
+        if any(s["status"] == "held" for s in m["sources"]):
+            raise Busy("קודם צריך לאשר את התמלול (\"כן, להתחיל תמלול\").")
         if m["status"] in ("recording", "processing", "new") or stage in PROCESSING_STAGES:
             jobs.update(mid, draft_requested=True)
             return False

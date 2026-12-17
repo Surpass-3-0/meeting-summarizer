@@ -43,6 +43,7 @@ DEFAULTS = {
     "reviewer_email": "orl@surpass.co.il",
     "last_capture": None,  # the meeting type and monitors chosen last time
     "mic_id": None,  # the microphone to record from; None = Windows' default
+    "live_transcribe": False,  # transcribe while recording; off: after "סיימתי" it waits for the user's OK, so the computer stays free
 }
 
 for d in (MEETINGS, BACKUPS, CHECKS):

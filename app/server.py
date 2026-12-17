@@ -130,7 +130,8 @@ def _summary_row(m: dict) -> dict:
             "date": d.get("date"), "progress": m.get("progress"), "audio": (m.get("audio_check") or {}).get("status"),
             "error": m.get("error"), "purged": bool(m.get("purged")), "folder": d.get("folder"),
             "record": m.get("record_progress"), "start": m.get("recorded_start") or m.get("created"),
-            "media_left": m["status"] == "approved" and not m.get("cleanup_skipped") and pipeline.has_media(m)}
+            "media_left": m["status"] == "approved" and not m.get("cleanup_skipped") and pipeline.has_media(m),
+            "held": any(s["status"] == "held" for s in m["sources"])}
 
 
 @app.post("/api/check")
@@ -259,6 +260,13 @@ def patch_meeting(mid: str, body: dict = Body(...)):
             style = body["summary"].get("style") or cur.get("style")
             jobs.write_json(mid, "summary.json", {**body["summary"], **({"style": style} if style else {})})
     return {"ok": True}
+
+
+@app.post("/api/meetings/{mid}/transcribe")
+def transcribe_now(mid: str):
+    """The user approved the transcription of a recording that waits after "סיימתי"."""
+    _meeting(mid)
+    return pipeline.start_transcription(mid)
 
 
 @app.post("/api/meetings/{mid}/draft")
