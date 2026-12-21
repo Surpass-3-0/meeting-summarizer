@@ -24,7 +24,20 @@ SETTINGS_FILE = DATA / "settings.json"
 HOME = Path.home()
 RECORDINGS_DIR = HOME / "Videos" / "Screen Recordings"
 SKILL_DIR = HOME / ".claude" / "skills" / "meeting-summary"
-CLIENTS_ROOT = Path("C:/Surpass")
+
+
+def _clients_root() -> Path:
+    """The Surpass folder with the client and project folders. Since 21/12/2026 it lives in OneDrive
+    (OneDrive - Surpass 3.0\\Surpass); C:/Surpass where there is no such folder. MS_CLIENTS_ROOT overrides."""
+    if os.environ.get("MS_CLIENTS_ROOT"):
+        return Path(os.environ["MS_CLIENTS_ROOT"])
+    onedrive = os.environ.get("OneDriveCommercial")
+    if onedrive and (Path(onedrive) / "Surpass").is_dir():
+        return Path(onedrive) / "Surpass"
+    return Path("C:/Surpass")
+
+
+CLIENTS_ROOT = _clients_root()
 SUMMARIES = Path(os.environ.get("MS_SUMMARIES") or CLIENTS_ROOT / "סיכומי פגישות")
 NODE_MODULES = ROOT / "node_modules"
 
